@@ -625,6 +625,28 @@ mod tests {
     use super::*;
     use crate::string_strategy::UnicodeStringStrategy;
 
+    fn english() -> &'static SymSpell<UnicodeStringStrategy> {
+        static ENGLISH: std::sync::OnceLock<SymSpell<UnicodeStringStrategy>> =
+            std::sync::OnceLock::new();
+        ENGLISH.get_or_init(|| {
+            let mut speller = SymSpell::default();
+            assert!(speller.load_dictionary("data/frequency_dictionary_en_82_765.txt", 0, 1, " "));
+            speller
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ascii_strategy_normalizes_dictionary_and_queries() {
+        let mut speller = SymSpell::<crate::AsciiStringStrategy>::default();
+        speller.load_dictionary_line("café 10", 0, 1, " ");
+        assert_eq!(speller.lookup("café", Verbosity::Top, 0)[0].term, "cafe");
+        assert_eq!(
+            speller.word_segmentation("cafécafe", 0).segmented_string,
+            "cafe cafe"
+        );
+    }
+
     #[test]
     fn validates_dictionary_settings_including_defaults() {
         let mut builder = SymSpellBuilder::<UnicodeStringStrategy>::default();
@@ -795,8 +817,7 @@ mod tests {
     #[test]
     fn test_lookup_compound_overflow() {
         let edit_distance_max = 2;
-        let mut sym_spell = SymSpell::<UnicodeStringStrategy>::default();
-        sym_spell.load_dictionary("./data/frequency_dictionary_en_82_765.txt", 0, 1, " ");
+        let sym_spell = english();
 
         let string_causing_overflow = "aaaaaaaaaaaaaaaaaaa";
         // This causes a multiplication overflow in 0.4.0
@@ -806,8 +827,7 @@ mod tests {
     #[test]
     fn test_lookup_compound() {
         let edit_distance_max = 2;
-        let mut sym_spell = SymSpell::<UnicodeStringStrategy>::default();
-        sym_spell.load_dictionary("./data/frequency_dictionary_en_82_765.txt", 0, 1, " ");
+        let sym_spell = english();
 
         let typo = "whereis th elove";
         let correction = "whereas the love";
@@ -870,13 +890,13 @@ mod tests {
     fn test_lookup_compound_with_bigrams() {
         let edit_distance_max = 2;
         let mut sym_spell = SymSpell::<UnicodeStringStrategy>::default();
-        sym_spell.load_dictionary("./data/frequency_dictionary_en_82_765.txt", 0, 1, " ");
-        sym_spell.load_bigram_dictionary(
+        assert!(sym_spell.load_dictionary("./data/frequency_dictionary_en_82_765.txt", 0, 1, " "));
+        assert!(sym_spell.load_bigram_dictionary(
             "./data/frequency_bigramdictionary_en_243_342.txt",
             0,
             2,
             " ",
-        );
+        ));
         let typo = "Can yu readthis";
         let correction = "can you read this";
         let results = sym_spell.lookup_compound(typo, edit_distance_max);
@@ -888,8 +908,7 @@ mod tests {
 
     #[test]
     fn test_lookup_top() {
-        let mut sym_spell = SymSpell::<UnicodeStringStrategy>::default();
-        sym_spell.load_dictionary("./data/frequency_dictionary_en_82_765.txt", 0, 1, " ");
+        let sym_spell = english();
 
         let results = sym_spell.lookup("roket", Verbosity::Top, 2);
         assert_eq!(1, results.len());
@@ -904,8 +923,7 @@ mod tests {
 
     #[test]
     fn test_lookup_all() {
-        let mut sym_spell = SymSpell::<UnicodeStringStrategy>::default();
-        sym_spell.load_dictionary("./data/frequency_dictionary_en_82_765.txt", 0, 1, " ");
+        let sym_spell = english();
 
         let results = sym_spell.lookup("roket", Verbosity::All, 2);
         assert!(results.len() > 1);
@@ -916,8 +934,7 @@ mod tests {
 
     #[test]
     fn test_lookup_closest() {
-        let mut sym_spell = SymSpell::<UnicodeStringStrategy>::default();
-        sym_spell.load_dictionary("./data/frequency_dictionary_en_82_765.txt", 0, 1, " ");
+        let sym_spell = english();
 
         let results = sym_spell.lookup("roket", Verbosity::Closest, 2);
         assert!(!results.is_empty());
@@ -928,8 +945,7 @@ mod tests {
 
     #[test]
     fn test_lookup_no_match() {
-        let mut sym_spell = SymSpell::<UnicodeStringStrategy>::default();
-        sym_spell.load_dictionary("./data/frequency_dictionary_en_82_765.txt", 0, 1, " ");
+        let sym_spell = english();
 
         let results = sym_spell.lookup("xzxzxzxz", Verbosity::Top, 2);
         assert!(results.is_empty());
@@ -937,8 +953,7 @@ mod tests {
 
     #[test]
     fn test_lookup_empty_input() {
-        let mut sym_spell = SymSpell::<UnicodeStringStrategy>::default();
-        sym_spell.load_dictionary("./data/frequency_dictionary_en_82_765.txt", 0, 1, " ");
+        let sym_spell = english();
 
         // empty input with edit distance 2 matches short words (e.g. "a", "i")
         let results = sym_spell.lookup("", Verbosity::Top, 2);
@@ -1065,8 +1080,7 @@ mod tests {
     #[test]
     fn test_word_segmentation() {
         let edit_distance_max = 2;
-        let mut sym_spell = SymSpell::<UnicodeStringStrategy>::default();
-        sym_spell.load_dictionary("./data/frequency_dictionary_en_82_765.txt", 0, 1, " ");
+        let sym_spell = english();
 
         let typo = "thequickbrownfoxjumpsoverthelazydog";
         let correction = "the quick brown fox jumps over the lazy dog";

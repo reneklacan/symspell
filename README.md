@@ -128,4 +128,5 @@ cargo install wasm-pack --locked
 cargo clippy --locked --target wasm32-unknown-unknown --all-features --all-targets -- -D warnings
 wasm-pack test --firefox --headless -- --locked --all-features --lib
 wasm-pack build --release --target nodejs -- --locked
+node tests/wasm.cjs
 ```
