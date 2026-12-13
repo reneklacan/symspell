@@ -1,7 +1,7 @@
 use std::cmp;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader};
@@ -229,7 +229,7 @@ impl<T: StringStrategy> SymSpell<T> {
     /// # Arguments
     ///
     /// * `input` - The word being spell checked.
-    /// * `verbosity` - The value controlling the quantity/closeness of the retuned suggestions.
+    /// * `verbosity` - The value controlling the quantity/closeness of the returned suggestions.
     /// * `max_edit_distance` - The maximum edit distance between input and suggested words.
     ///
     /// # Examples
@@ -249,191 +249,87 @@ impl<T: StringStrategy> SymSpell<T> {
     ) -> Vec<Suggestion> {
         self.check_distance(max_edit_distance).unwrap();
 
-        let mut suggestions: Vec<Suggestion> = Vec::new();
-
-        let prep_input = self.string_strategy.prepare(input);
-        let input = prep_input.as_str();
+        let prepared = self.string_strategy.prepare(input);
+        let input = prepared.as_str();
         let input_len = self.string_strategy.len(input) as i64;
-
-        if input_len - self.max_dictionary_edit_distance > self.max_length {
+        let mut suggestions = Vec::new();
+        if input_len - max_edit_distance > self.max_length {
             return suggestions;
         }
 
-        let mut hashset1: HashSet<String> = HashSet::new();
-        let mut hashset2: HashSet<String> = HashSet::new();
-
-        if self.words.contains_key(input) {
-            let suggestion_count = self.words[input];
-            suggestions.push(Suggestion::new(input, 0, suggestion_count));
-
+        if let Some(&count) = self.words.get(input) {
+            suggestions.push(Suggestion::new(input, 0, count));
             if verbosity != Verbosity::All {
                 return suggestions;
             }
         }
-
-        hashset2.insert(input.to_string());
-
-        let mut max_edit_distance2 = max_edit_distance;
-        let mut candidate_pointer = 0;
-        let mut candidates = Vec::new();
-
-        let mut input_prefix_len = input_len;
-
-        if input_prefix_len > self.prefix_length {
-            input_prefix_len = self.prefix_length;
-            candidates.push(
-                self.string_strategy
-                    .slice(input, 0, input_prefix_len as usize),
-            );
-        } else {
-            candidates.push(input.to_string());
+        if max_edit_distance == 0 {
+            return suggestions;
         }
 
-        while candidate_pointer < candidates.len() {
-            let candidate = candidates[candidate_pointer].clone();
-            candidate_pointer += 1;
-            let candidate_len = self.string_strategy.len(&candidate) as i64;
-            let length_diff = input_prefix_len - candidate_len;
+        let prefix_len = input_len.min(self.prefix_length);
+        let prefix = self.string_strategy.slice(input, 0, prefix_len as usize);
+        let mut candidates = VecDeque::from([prefix]);
+        let mut seen_deletes = HashSet::new();
+        let mut seen_words = HashSet::new();
+        let mut limit = max_edit_distance;
 
-            if length_diff > max_edit_distance2 {
-                if verbosity == Verbosity::All {
-                    continue;
-                }
+        // Visit deletes breadth-first. Once a closer match lowers the limit,
+        // deeper candidates can no longer improve Top or Closest.
+        while let Some(candidate) = candidates.pop_front() {
+            let candidate_len = self.string_strategy.len(&candidate) as i64;
+            let depth = prefix_len - candidate_len;
+            if depth > limit {
                 break;
             }
 
-            if let Some(dict_suggestions) = self.deletes.get(&self.get_string_hash(&candidate)) {
-                for suggestion in dict_suggestions {
-                    let suggestion_len = self.string_strategy.len(suggestion) as i64;
-
-                    if suggestion.as_ref() == input {
-                        continue;
-                    }
-
-                    if (suggestion_len - input_len).abs() > max_edit_distance2
-                        || suggestion_len < candidate_len
-                        || (suggestion_len == candidate_len
-                            && suggestion.as_ref() != candidate.as_str())
+            if let Some(words) = self.deletes.get(&self.get_string_hash(&candidate)) {
+                for word in words {
+                    let term = word.as_ref();
+                    let len = self.string_strategy.len(term) as i64;
+                    if term == input
+                        || (len - input_len).abs() > limit
+                        || len.min(self.prefix_length) - candidate_len > limit
+                        || !seen_words.insert(term)
                     {
                         continue;
                     }
 
-                    let sugg_prefix_len = cmp::min(suggestion_len, self.prefix_length);
-
-                    if sugg_prefix_len > input_prefix_len
-                        && sugg_prefix_len - candidate_len > max_edit_distance2
-                    {
-                        continue;
-                    }
-
-                    let distance;
-
-                    if candidate_len == 0 {
-                        distance = cmp::max(input_len, suggestion_len);
-
-                        if distance > max_edit_distance2 || hashset2.contains(suggestion.as_ref()) {
-                            continue;
-                        }
-                        hashset2.insert(suggestion.to_string());
-                    } else if suggestion_len == 1 {
-                        distance = if !input.contains(&self.string_strategy.slice(suggestion, 0, 1))
-                        {
-                            input_len
-                        } else {
-                            input_len - 1
-                        };
-
-                        if distance > max_edit_distance2 || hashset2.contains(suggestion.as_ref()) {
-                            continue;
-                        }
-
-                        hashset2.insert(suggestion.to_string());
-                    } else if self.has_different_suffix(
-                        max_edit_distance,
-                        input,
-                        input_len,
-                        candidate_len,
-                        suggestion,
-                        suggestion_len,
-                    ) {
-                        continue;
+                    let distance = if candidate_len == 0 {
+                        input_len.max(len)
                     } else {
-                        if verbosity != Verbosity::All
-                            && !self.delete_in_suggestion_prefix(
-                                &candidate,
-                                candidate_len,
-                                suggestion,
-                                suggestion_len,
-                            )
-                        {
-                            continue;
-                        }
-
-                        if hashset2.contains(suggestion.as_ref()) {
-                            continue;
-                        }
-                        hashset2.insert(suggestion.to_string());
-
-                        distance = edit_distance::distance(input, suggestion, max_edit_distance2);
-
-                        if distance < 0 {
-                            continue;
-                        }
+                        edit_distance::distance(input, term, limit)
+                    };
+                    if distance < 0 || distance > limit {
+                        continue;
                     }
 
-                    if distance <= max_edit_distance2 {
-                        let suggestion_count = self.words[suggestion];
-                        let si = Suggestion::new(suggestion.as_ref(), distance, suggestion_count);
-
-                        if !suggestions.is_empty() {
-                            match verbosity {
-                                Verbosity::Closest => {
-                                    if distance < max_edit_distance2 {
-                                        suggestions.clear();
-                                    }
-                                }
-                                Verbosity::Top => {
-                                    if distance < max_edit_distance2
-                                        || suggestion_count > suggestions[0].count
-                                    {
-                                        max_edit_distance2 = distance;
-                                        suggestions[0] = si;
-                                    }
-                                    continue;
-                                }
-                                _ => (),
+                    let count = self.words[term];
+                    if verbosity != Verbosity::All {
+                        if distance < limit {
+                            suggestions.clear();
+                            limit = distance;
+                        } else if verbosity == Verbosity::Top && !suggestions.is_empty() {
+                            if suggestions[0].count >= count {
+                                continue;
                             }
+                            suggestions.clear();
                         }
-
-                        if verbosity != Verbosity::All {
-                            max_edit_distance2 = distance;
-                        }
-
-                        suggestions.push(si);
                     }
+                    suggestions.push(Suggestion::new(term, distance, count));
                 }
             }
 
-            if length_diff < max_edit_distance && candidate_len <= self.prefix_length {
-                if verbosity != Verbosity::All && length_diff >= max_edit_distance2 {
-                    continue;
-                }
-
+            if depth < limit {
                 for i in 0..candidate_len {
                     let delete = self.string_strategy.remove(&candidate, i as usize);
-
-                    if !hashset1.contains(&delete) {
-                        hashset1.insert(delete.clone());
-                        candidates.push(delete);
+                    if seen_deletes.insert(delete.clone()) {
+                        candidates.push_back(delete);
                     }
                 }
             }
         }
-
-        if suggestions.len() > 1 {
-            suggestions.sort();
-        }
-
+        suggestions.sort();
         suggestions
     }
 
@@ -650,37 +546,6 @@ impl<T: StringStrategy> SymSpell<T> {
         compositions[ci].to_owned()
     }
 
-    fn delete_in_suggestion_prefix(
-        &self,
-        delete: &str,
-        delete_len: i64,
-        suggestion: &str,
-        suggestion_len: i64,
-    ) -> bool {
-        if delete_len == 0 {
-            return true;
-        }
-        let suggestion_len = if self.prefix_length < suggestion_len {
-            self.prefix_length
-        } else {
-            suggestion_len
-        };
-        let mut j = 0;
-        for i in 0..delete_len {
-            let del_char = self.string_strategy.at(delete, i as isize).unwrap();
-            while j < suggestion_len
-                && del_char != self.string_strategy.at(suggestion, j as isize).unwrap()
-            {
-                j += 1;
-            }
-
-            if j == suggestion_len {
-                return false;
-            }
-        }
-        true
-    }
-
     fn create_dictionary_entry<K>(&mut self, key: K, count: i64) -> bool
     where
         K: Clone + AsRef<str> + Into<String>,
@@ -768,49 +633,6 @@ impl<T: StringStrategy> SymSpell<T> {
         }
     }
 
-    fn has_different_suffix(
-        &self,
-        max_edit_distance: i64,
-        input: &str,
-        input_len: i64,
-        candidate_len: i64,
-        suggestion: &str,
-        suggestion_len: i64,
-    ) -> bool {
-        // handles the shortcircuit of min_distance
-        // assignment when first boolean expression
-        // evaluates to false
-        let min = if self.prefix_length - max_edit_distance == candidate_len {
-            cmp::min(input_len, suggestion_len) - self.prefix_length
-        } else {
-            0
-        };
-
-        (self.prefix_length - max_edit_distance == candidate_len)
-            && (((min - self.prefix_length) > 1)
-                && (self
-                    .string_strategy
-                    .suffix(input, (input_len + 1 - min) as usize)
-                    != self
-                        .string_strategy
-                        .suffix(suggestion, (suggestion_len + 1 - min) as usize)))
-            || ((min > 0)
-                && (self.string_strategy.at(input, (input_len - min) as isize)
-                    != self
-                        .string_strategy
-                        .at(suggestion, (suggestion_len - min) as isize))
-                && ((self
-                    .string_strategy
-                    .at(input, (input_len - min - 1) as isize)
-                    != self
-                        .string_strategy
-                        .at(suggestion, (suggestion_len - min) as isize))
-                    || (self.string_strategy.at(input, (input_len - min) as isize)
-                        != self
-                            .string_strategy
-                            .at(suggestion, (suggestion_len - min - 1) as isize))))
-    }
-
     fn get_string_hash(&self, s: &str) -> u64 {
         let mut hasher = DefaultHasher::new();
         s.hash(&mut hasher);
@@ -851,6 +673,69 @@ mod tests {
             assert!(speller.load_dictionary_line(line, 0, 1, " "));
         }
         speller
+    }
+
+    #[test]
+    fn ranks_closest_and_all_by_distance_then_descending_frequency() {
+        let speller = dictionary(&["cat 100", "bat 10", "mat 30", "cats 200"]);
+        for (verbosity, expected) in [
+            (Verbosity::Top, vec!["cat"]),
+            (Verbosity::Closest, vec!["cat", "mat", "bat"]),
+            (Verbosity::All, vec!["cat", "mat", "bat", "cats"]),
+        ] {
+            let result = speller.lookup("hat", verbosity, 2);
+            assert_eq!(
+                result.iter().map(|s| s.term.as_str()).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn lookup_matches_full_distance_across_prefix_boundary() {
+        let mut speller = SymSpellBuilder::<UnicodeStringStrategy>::default()
+            .prefix_length(3)
+            .build()
+            .unwrap();
+        let terms = [
+            "a",
+            "ab",
+            "ba",
+            "abc",
+            "cab",
+            "aabb",
+            "café",
+            "cafe",
+            "abcdef",
+            "abdcéf",
+            "日本語",
+        ];
+        for (i, term) in terms.iter().enumerate() {
+            speller.load_dictionary_line(&format!("{term} {}", i + 1), 0, 1, " ");
+        }
+        for input in [
+            "", "a", "aa", "ca", "abc", "cab", "cfaé", "abdcef", "abéf", "日本",
+        ] {
+            for limit in 0..=2 {
+                let mut expected = terms
+                    .iter()
+                    .filter_map(|&term| {
+                        let d = strsim::damerau_levenshtein(input, term) as i64;
+                        (d <= limit).then_some((term, d))
+                    })
+                    .collect::<Vec<_>>();
+                expected.sort_by_key(|&(term, d)| (d, std::cmp::Reverse(speller.words[term])));
+                let actual = speller.lookup(input, Verbosity::All, limit);
+                assert_eq!(
+                    actual
+                        .iter()
+                        .map(|s| (s.term.as_str(), s.distance))
+                        .collect::<Vec<_>>(),
+                    expected,
+                    "{input} at {limit}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -33,7 +33,7 @@ impl Ord for Suggestion {
     fn cmp(&self, other: &Suggestion) -> Ordering {
         let distance_cmp = self.distance.cmp(&other.distance);
         if distance_cmp == Ordering::Equal {
-            return self.count.cmp(&other.count);
+            return other.count.cmp(&self.count);
         }
         distance_cmp
     }
