@@ -66,6 +66,8 @@ let mut symspell: SymSpell<AsciiStringStrategy> = SymSpellBuilder::default()
 
 The builder requires a nonnegative edit distance and count threshold. The prefix length must exceed the maximum dictionary edit distance. Pass a query distance between zero and that maximum, inclusive.
 
+Repeated dictionary rows add to a word’s frequency. A word becomes searchable once its total reaches the threshold. Results are ordered by distance, then by highest frequency.
+
 ### String Strategy
 
 String strategy is abstraction for string manipulation, for example preprocessing.
@@ -121,7 +123,7 @@ cargo doc --locked --all-features --no-deps
 
 The native tests use the dictionary files included in `data/`. The optional `serde` feature enables serialization of the Rust dictionary and suggestions.
 
-For WebAssembly, install `wasm-pack` and Firefox, then run:
+For WebAssembly, install `wasm-pack`, Firefox and Node.js, then run:
 
 ```sh
 cargo install wasm-pack --locked

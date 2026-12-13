@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
+use std::collections::hash_map::{DefaultHasher, Entry};
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
@@ -214,6 +214,9 @@ impl<T: StringStrategy> SymSpell<T> {
         let first = fields
             .nth(usize::try_from(term_index).ok()?)
             .filter(|s| !s.is_empty())?;
+        if count < 0 {
+            return None;
+        }
         let key = if two_words {
             let second = fields.next().filter(|s| !s.is_empty())?;
             self.string_strategy.prepare(&format!("{first} {second}"))
@@ -257,7 +260,11 @@ impl<T: StringStrategy> SymSpell<T> {
             return suggestions;
         }
 
-        if let Some(&count) = self.words.get(input) {
+        if let Some(&count) = self
+            .words
+            .get(input)
+            .filter(|&&c| c >= self.count_threshold)
+        {
             suggestions.push(Suggestion::new(input, 0, count));
             if verbosity != Verbosity::All {
                 return suggestions;
@@ -485,7 +492,7 @@ impl<T: StringStrategy> SymSpell<T> {
         }
         let corpus_log = (self.corpus_word_count as f64).log10();
         let len = input.chars().count();
-        if self.words.is_empty() {
+        if self.max_length == 0 {
             return Composition {
                 segmented_string: input.to_owned(),
                 distance_sum: len as i64,
@@ -573,19 +580,26 @@ impl<T: StringStrategy> SymSpell<T> {
     }
 
     fn create_dictionary_entry(&mut self, key: String, count: i64) {
-        if count < self.count_threshold {
-            return;
-        }
-        if let Some(existing) = self.words.get_mut(key.as_str()) {
-            *existing = existing.saturating_add(count);
+        // Keep counts for rare words, but index them only once they qualify.
+        let key: Arc<str> = key.into();
+        let total = match self.words.entry(Arc::clone(&key)) {
+            Entry::Occupied(mut entry) => {
+                let previous = *entry.get();
+                let total = previous.saturating_add(count);
+                entry.insert(total);
+                if previous >= self.count_threshold {
+                    return;
+                }
+                total
+            }
+            Entry::Vacant(entry) => *entry.insert(count),
+        };
+        if total < self.count_threshold {
             return;
         }
 
         let len = self.string_strategy.len(&key) as i64;
         self.max_length = self.max_length.max(len);
-        // All deletion buckets for a word share one allocation.
-        let key: Arc<str> = key.into();
-        self.words.insert(Arc::clone(&key), count);
         if self.max_dictionary_edit_distance == 0 {
             return;
         }
@@ -641,6 +655,7 @@ mod tests {
         let mut speller = SymSpell::<crate::AsciiStringStrategy>::default();
         speller.load_dictionary_line("café 10", 0, 1, " ");
         assert_eq!(speller.lookup("café", Verbosity::Top, 0)[0].term, "cafe");
+        assert_eq!(speller.lookup_compound("café", 0)[0].term, "cafe");
         assert_eq!(
             speller.word_segmentation("cafécafe", 0).segmented_string,
             "cafe cafe"
@@ -685,6 +700,12 @@ mod tests {
             .unwrap();
         speller.load_dictionary_line("low 1", 0, 1, " ");
         assert!(speller.lookup("low", Verbosity::Top, 0).is_empty());
+        assert!(speller.lookup("low", Verbosity::All, 1).is_empty());
+        speller.load_dictionary_line("low 1", 0, 1, " ");
+        assert_eq!(speller.lookup("low", Verbosity::Top, 0)[0].count, 2);
+        speller.load_dictionary_line("low 1", 0, 1, " ");
+        assert_eq!(speller.lookup("low", Verbosity::Top, 0)[0].count, 3);
+        assert_eq!(speller.lookup("lo", Verbosity::All, 1)[0].term, "low");
         for line in ["cat 2", "cat 3"] {
             speller.load_dictionary_line(line, 0, 1, " ");
         }
@@ -794,6 +815,7 @@ mod tests {
     fn breaks_join_ties_by_estimated_frequency() {
         let speller = dictionary(&["in 8469404971", "to 12136980858", "int 54000221"]);
         assert_eq!(speller.lookup_compound("in t", 2)[0].term, "in to");
+        assert_eq!(english().lookup_compound("the ory", 2)[0].term, "the or");
         let speller = dictionary(&["in 10", "to 20", "int 5"]);
         assert_eq!(speller.lookup_compound("in t", 2)[0].term, "int");
     }
@@ -970,6 +992,7 @@ mod tests {
         let mut speller = SymSpell::<UnicodeStringStrategy>::default();
         for (line, term, count) in [
             ("word", 0, 1),
+            ("word -1", 0, 1),
             ("word 1", -1, 1),
             ("word 1", 0, 2),
             ("word 1", 2, 1),
