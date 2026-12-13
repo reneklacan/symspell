@@ -18,14 +18,18 @@ pub enum Verbosity {
     All,
 }
 
+const DEFAULT_DISTANCE: i64 = 2;
+const DEFAULT_PREFIX_LENGTH: i64 = 7;
+
 #[derive(derive_builder::Builder, PartialEq)]
+#[builder(build_fn(validate = "Self::validate"))]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SymSpell<T: StringStrategy> {
     /// Maximum edit distance for doing lookups.
-    #[builder(default = "2")]
+    #[builder(default = "DEFAULT_DISTANCE")]
     max_dictionary_edit_distance: i64,
     /// The length of word prefixes used for spell checking.
-    #[builder(default = "7")]
+    #[builder(default = "DEFAULT_PREFIX_LENGTH")]
     prefix_length: i64,
     /// The minimum frequency count for dictionary words to be considered correct spellings.
     #[builder(default = "1")]
@@ -54,6 +58,21 @@ pub struct SymSpell<T: StringStrategy> {
     string_strategy: T,
 }
 
+impl<T: StringStrategy> SymSpellBuilder<T> {
+    fn validate(&self) -> Result<(), String> {
+        let distance = self
+            .max_dictionary_edit_distance
+            .unwrap_or(DEFAULT_DISTANCE);
+        if distance < 0 || self.count_threshold.is_some_and(|count| count < 0) {
+            return Err("edit distance and count threshold must be nonnegative".into());
+        }
+        if self.prefix_length.unwrap_or(DEFAULT_PREFIX_LENGTH) <= distance {
+            return Err("prefix_length must exceed max_dictionary_edit_distance".into());
+        }
+        Ok(())
+    }
+}
+
 impl<T: StringStrategy> Default for SymSpell<T> {
     fn default() -> SymSpell<T> {
         SymSpellBuilder::default().build().unwrap()
@@ -74,6 +93,13 @@ fn read_dictionary(corpus: &str, mut load_line: impl FnMut(&str)) -> bool {
 }
 
 impl<T: StringStrategy> SymSpell<T> {
+    pub(crate) fn check_distance(&self, distance: i64) -> Result<(), &'static str> {
+        if !(0..=self.max_dictionary_edit_distance).contains(&distance) {
+            return Err("max_edit_distance must be between 0 and max_dictionary_edit_distance");
+        }
+        Ok(())
+    }
+
     /// Load multiple dictionary entries from a file of word/frequency count pairs.
     /// Returns false on I/O errors. Malformed lines are skipped.
     ///
@@ -221,9 +247,7 @@ impl<T: StringStrategy> SymSpell<T> {
         verbosity: Verbosity,
         max_edit_distance: i64,
     ) -> Vec<Suggestion> {
-        if max_edit_distance > self.max_dictionary_edit_distance {
-            panic!("max_edit_distance is bigger than max_dictionary_edit_distance");
-        }
+        self.check_distance(max_edit_distance).unwrap();
 
         let mut suggestions: Vec<Suggestion> = Vec::new();
 
@@ -923,6 +947,28 @@ impl<T: StringStrategy> SymSpell<T> {
 mod tests {
     use super::*;
     use crate::string_strategy::UnicodeStringStrategy;
+
+    #[test]
+    fn validates_dictionary_settings_including_defaults() {
+        let mut builder = SymSpellBuilder::<UnicodeStringStrategy>::default();
+        assert!(builder.prefix_length(2).build().is_err());
+        assert!(builder.prefix_length(3).build().is_ok());
+        assert!(builder.max_dictionary_edit_distance(-1).build().is_err());
+        assert!(
+            builder
+                .max_dictionary_edit_distance(0)
+                .prefix_length(1)
+                .build()
+                .is_ok()
+        );
+        assert!(builder.count_threshold(-1).build().is_err());
+        assert!(
+            SymSpellBuilder::<UnicodeStringStrategy>::default()
+                .max_dictionary_edit_distance(7)
+                .build()
+                .is_err()
+        );
+    }
 
     #[test]
     fn test_lookup_compound_overflow() {

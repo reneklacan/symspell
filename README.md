@@ -64,6 +64,8 @@ let mut symspell: SymSpell<AsciiStringStrategy> = SymSpellBuilder::default()
     .unwrap();
 ```
 
+The builder requires a nonnegative edit distance and count threshold. The prefix length must exceed the maximum dictionary edit distance. Pass a query distance between zero and that maximum, inclusive.
+
 ### String Strategy
 
 String strategy is abstraction for string manipulation, for example preprocessing.
@@ -100,6 +102,8 @@ symspell.load_dictionary(dictionary, { term_index: 0,  count_index: 1, separator
 symspell.load_bigram_dictionary(bigram_dict, { term_index: 0,  count_index: 2, separator: " "});
 symspell.lookup_compound(sentence, 1);
 ```
+
+The JavaScript methods throw on invalid settings, query distances or malformed dictionary rows. Entries loaded before an invalid row remain in the dictionary. Counts are JavaScript numbers. If a count exceeds the safe integer range, lookup throws instead of returning a rounded value.
 
 It can be compiled using `wasm-pack` (eg. `wasm-pack build --release --target nodejs`)
 

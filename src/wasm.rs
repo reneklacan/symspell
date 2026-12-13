@@ -24,6 +24,32 @@ pub struct DictParams {
     separator: String,
 }
 
+fn load_lines(
+    input: &[u8],
+    args: &JsValue,
+    mut load: impl FnMut(&str, i64, i64, &str) -> bool,
+) -> Result<(), JsValue> {
+    let params: DictParams = serde_wasm_bindgen::from_value(args.clone())
+        .map_err(|_| JsValue::from("Unable to parse arguments"))?;
+    let corpus = str::from_utf8(input).map_err(|_| JsValue::from("Invalid UTF-8"))?;
+    for (i, line) in corpus.lines().enumerate() {
+        if !line.trim().is_empty()
+            && !load(
+                line,
+                params.term_index.into(),
+                params.count_index.into(),
+                &params.separator,
+            )
+        {
+            return Err(JsValue::from(format!(
+                "Invalid dictionary entry on line {}",
+                i + 1
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[wasm_bindgen(js_name = SymSpell)]
 pub struct JSSymSpell {
     symspell: SymSpell<UnicodeStringStrategy>,
@@ -47,37 +73,16 @@ impl JSSymSpell {
     }
 
     pub fn load_dictionary(&mut self, input: &[u8], args: &JsValue) -> Result<(), JsValue> {
-        let params: DictParams = serde_wasm_bindgen::from_value(args.clone())
-            .map_err(|_| JsValue::from("Unable to parse arguments"))?;
-
-        let corpus = str::from_utf8(input).map_err(|_| JsValue::from("Invalid UTF-8"))?;
-
-        for line in corpus.lines() {
-            self.symspell.load_dictionary_line(
-                line,
-                params.term_index as i64,
-                params.count_index as i64,
-                &params.separator,
-            );
-        }
-        Ok(())
+        load_lines(input, args, |line, term, count, sep| {
+            self.symspell.load_dictionary_line(line, term, count, sep)
+        })
     }
 
     pub fn load_bigram_dictionary(&mut self, input: &[u8], args: &JsValue) -> Result<(), JsValue> {
-        let params: DictParams = serde_wasm_bindgen::from_value(args.clone())
-            .map_err(|_| JsValue::from("Unable to parse arguments"))?;
-
-        let corpus = str::from_utf8(input).map_err(|_| JsValue::from("Invalid UTF-8"))?;
-
-        for line in corpus.lines() {
-            self.symspell.load_bigram_dictionary_line(
-                line,
-                params.term_index as i64,
-                params.count_index as i64,
-                &params.separator,
-            );
-        }
-        Ok(())
+        load_lines(input, args, |line, term, count, sep| {
+            self.symspell
+                .load_bigram_dictionary_line(line, term, count, sep)
+        })
     }
 
     pub fn lookup_compound(
@@ -85,6 +90,7 @@ impl JSSymSpell {
         input: &str,
         edit_distance: i32,
     ) -> Result<Vec<JsValue>, JsValue> {
+        self.symspell.check_distance(edit_distance.into())?;
         let res = self.symspell.lookup_compound(input, edit_distance as i64);
         js_suggestions(&res)
     }
@@ -95,6 +101,7 @@ impl JSSymSpell {
         verbosity: i8,
         max_edit_distance: i32,
     ) -> Result<Vec<JsValue>, JsValue> {
+        self.symspell.check_distance(max_edit_distance.into())?;
         let sym_verbosity = match verbosity {
             0 => Verbosity::Top,
             1 => Verbosity::All,
@@ -114,6 +121,7 @@ impl JSSymSpell {
         input: &str,
         max_edit_distance: i32,
     ) -> Result<JsValue, JsValue> {
+        self.symspell.check_distance(max_edit_distance.into())?;
         let seg = self
             .symspell
             .word_segmentation(input, max_edit_distance as i64);
@@ -127,6 +135,28 @@ mod tests {
     use wasm_bindgen_test::*;
 
     wasm_bindgen_test_configure!(run_in_browser);
+
+    #[wasm_bindgen_test]
+    fn invalid_arguments_return_errors() {
+        let mut speller = JSSymSpell {
+            symspell: SymSpell::default(),
+        };
+        for d in [-1, 3] {
+            assert!(speller.lookup("cat", 0, d).is_err());
+            assert!(speller.lookup_compound("cat", d).is_err());
+            assert!(speller.word_segmentation("cat", d).is_err());
+        }
+        assert!(speller.lookup("cat", 3, 0).is_err());
+        let args = serde_wasm_bindgen::to_value(&DictParams {
+            term_index: 0,
+            count_index: 1,
+            separator: " ".into(),
+        })
+        .unwrap();
+        assert!(speller.load_dictionary(b"cat bad", &args).is_err());
+        assert!(speller.load_bigram_dictionary(b"cat", &args).is_err());
+        assert!(speller.load_dictionary(&[0xff], &args).is_err());
+    }
 
     #[wasm_bindgen_test]
     fn large_counts_are_returned_as_javascript_numbers() {
