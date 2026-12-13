@@ -326,6 +326,7 @@ dependencies = [
  "derive_builder",
  "serde",
  "serde-wasm-bindgen",
+ "serde_json",
  "strsim",
  "unidecode",
  "wasm-bindgen",

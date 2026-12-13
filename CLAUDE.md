@@ -29,10 +29,10 @@ wasm-pack test --firefox --headless
 The crate is generic over `StringStrategy`, which controls how strings are normalized:
 - `UnicodeStringStrategy` — preserves Unicode characters
 - `AsciiStringStrategy` — transliterates to ASCII via `unidecode` (non-WASM only)
-- `UnicodeiStringStrategy` — case-insensitive Unicode
+- `UnicodeiStringStrategy` — compatibility alias for `UnicodeStringStrategy`
 
 **Core types:**
-- `SymSpell<T: StringStrategy>` (`src/symspell.rs`) — main struct holding the deletion-indexed dictionary (`deletes: HashMap<u64, Vec<Box<str>>>`), word frequencies (`words`), and bigram frequencies (`bigrams`). Constructed via `SymSpellBuilder`.
+- `SymSpell<T: StringStrategy>` (`src/symspell.rs`) — main struct holding the deletion-indexed dictionary (`deletes: HashMap<u64, Vec<Arc<str>>>`), word frequencies (`words`), and bigram frequencies (`bigrams`). Constructed via `SymSpellBuilder`.
 - `Suggestion` (`src/suggestion.rs`) — result type with term, edit distance, and frequency count.
 - `Composition` (`src/composition.rs`) — word segmentation result.
 - `Verbosity` enum — `Top` (best only), `Closest` (all at min distance), `All` (all within max distance).
@@ -41,7 +41,7 @@ The crate is generic over `StringStrategy`, which controls how strings are norma
 - `load_dictionary` / `load_bigram_dictionary` — load frequency dictionaries from files
 - `lookup` — single-word correction
 - `lookup_compound` — multi-word sentence correction (handles splits/joins, uses bigrams for ranking)
-- `word_segmentation` — segments concatenated words (e.g., "thequickbrownfox" → "the quick brown fox")
+- `word_segmentation` — segments concatenated words and corrects typos (e.g., "hellowrold" → "hello world")
 
 **WASM bindings** (`src/wasm.rs`) — `JSSymSpell` wraps `SymSpell<UnicodeStringStrategy>` for JavaScript via `wasm-bindgen`.
 

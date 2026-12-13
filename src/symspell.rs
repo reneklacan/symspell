@@ -4,6 +4,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader};
+use std::sync::Arc;
 
 use crate::composition::Composition;
 use crate::edit_distance;
@@ -46,9 +47,9 @@ pub struct SymSpell<T: StringStrategy> {
     #[builder(default = "0", setter(skip))]
     max_length: i64,
     #[builder(default = "HashMap::new()", setter(skip))]
-    deletes: HashMap<u64, Vec<Box<str>>>,
+    deletes: HashMap<u64, Vec<Arc<str>>>,
     #[builder(default = "HashMap::new()", setter(skip))]
-    words: HashMap<Box<str>, i64>,
+    words: HashMap<Arc<str>, i64>,
     #[builder(default = "HashMap::new()", setter(skip))]
     bigrams: HashMap<Box<str>, i64>,
     #[builder(default = "i64::MAX", setter(skip))]
@@ -571,90 +572,44 @@ impl<T: StringStrategy> SymSpell<T> {
         }
     }
 
-    fn create_dictionary_entry<K>(&mut self, key: K, count: i64) -> bool
-    where
-        K: Clone + AsRef<str> + Into<String>,
-    {
+    fn create_dictionary_entry(&mut self, key: String, count: i64) {
         if count < self.count_threshold {
-            return false;
+            return;
+        }
+        if let Some(existing) = self.words.get_mut(key.as_str()) {
+            *existing = existing.saturating_add(count);
+            return;
         }
 
-        let key_clone = key.clone().into().into_boxed_str();
-
-        match self.words.get(key.as_ref()) {
-            Some(i) => {
-                let updated_count = if i64::MAX - i > count {
-                    i + count
-                } else {
-                    i64::MAX
-                };
-                self.words.insert(key_clone, updated_count);
-                return false;
-            }
-            None => {
-                self.words.insert(key_clone, count);
-            }
+        let len = self.string_strategy.len(&key) as i64;
+        self.max_length = self.max_length.max(len);
+        // All deletion buckets for a word share one allocation.
+        let key: Arc<str> = key.into();
+        self.words.insert(Arc::clone(&key), count);
+        if self.max_dictionary_edit_distance == 0 {
+            return;
         }
 
-        let key_len = self.string_strategy.len(key.as_ref());
-
-        if key_len as i64 > self.max_length {
-            self.max_length = key_len as i64;
-        }
-
-        let edits = self.edits_prefix(key.as_ref());
-
-        for delete in edits {
-            let delete_hash = self.get_string_hash(&delete);
-
+        let prefix = self
+            .string_strategy
+            .slice(&key, 0, len.min(self.prefix_length) as usize);
+        let mut deletes = HashSet::new();
+        self.edits(&prefix, self.max_dictionary_edit_distance, &mut deletes);
+        for hash in deletes {
             self.deletes
-                .entry(delete_hash)
-                .and_modify(|e| e.push(key.clone().into().into_boxed_str()))
-                .or_insert_with(|| vec![key.clone().into().into_boxed_str()]);
+                .entry(hash)
+                .or_insert_with(|| Vec::with_capacity(1))
+                .push(Arc::clone(&key));
         }
-
-        true
     }
 
-    fn edits_prefix(&self, key: &str) -> HashSet<String> {
-        let mut hash_set = HashSet::new();
-
-        let key_len = self.string_strategy.len(key) as i64;
-
-        if key_len <= self.max_dictionary_edit_distance {
-            hash_set.insert("".to_string());
+    fn edits(&self, word: &str, remaining: i64, hashes: &mut HashSet<u64>) {
+        if !hashes.insert(self.get_string_hash(word)) || remaining == 0 {
+            return;
         }
-
-        if key_len > self.prefix_length {
-            let shortened_key = self
-                .string_strategy
-                .slice(key, 0, self.prefix_length as usize);
-            hash_set.insert(shortened_key.clone());
-            self.edits(&shortened_key, 0, &mut hash_set);
-        } else {
-            hash_set.insert(key.to_string());
-            self.edits(key, 0, &mut hash_set);
-        };
-
-        hash_set
-    }
-
-    fn edits(&self, word: &str, edit_distance: i64, delete_words: &mut HashSet<String>) {
-        let edit_distance = edit_distance + 1;
-        let word_len = self.string_strategy.len(word);
-
-        if word_len > 1 {
-            for i in 0..word_len {
-                let delete = self.string_strategy.remove(word, i);
-
-                if !delete_words.contains(&delete) {
-                    delete_words.insert(delete.clone());
-
-                    if edit_distance < self.max_dictionary_edit_distance {
-                        self.edits(&delete, edit_distance, delete_words);
-                    }
-                }
-            }
+        for i in 0..self.string_strategy.len(word) {
+            let delete = self.string_strategy.remove(word, i);
+            self.edits(&delete, remaining - 1, hashes);
         }
     }
 
@@ -698,6 +653,47 @@ mod tests {
             assert!(speller.load_dictionary_line(line, 0, 1, " "));
         }
         speller
+    }
+
+    #[test]
+    fn threshold_and_duplicate_counts_do_not_duplicate_suggestions() {
+        let mut speller = SymSpellBuilder::<UnicodeStringStrategy>::default()
+            .count_threshold(2)
+            .build()
+            .unwrap();
+        speller.load_dictionary_line("low 1", 0, 1, " ");
+        assert!(speller.lookup("low", Verbosity::Top, 0).is_empty());
+        for line in ["cat 2", "cat 3"] {
+            speller.load_dictionary_line(line, 0, 1, " ");
+        }
+        let result = speller.lookup("bat", Verbosity::All, 1);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].count, 5);
+        speller.load_dictionary_line("cat 9223372036854775807", 0, 1, " ");
+        assert_eq!(speller.lookup("cat", Verbosity::Top, 0)[0].count, i64::MAX);
+    }
+
+    #[test]
+    fn exact_only_dictionary_needs_no_delete_index() {
+        let mut speller = SymSpellBuilder::<UnicodeStringStrategy>::default()
+            .max_dictionary_edit_distance(0)
+            .build()
+            .unwrap();
+        speller.load_dictionary_line("word 10", 0, 1, " ");
+        assert!(speller.deletes.is_empty());
+        assert_eq!(speller.lookup("word", Verbosity::All, 0).len(), 1);
+        assert!(speller.lookup("wrod", Verbosity::All, 0).is_empty());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serialized_dictionary_retains_fuzzy_matches_and_counts() {
+        let speller = dictionary(&["café 20", "cake 10"]);
+        let json = serde_json::to_string(&speller).unwrap();
+        let restored: SymSpell<UnicodeStringStrategy> = serde_json::from_str(&json).unwrap();
+        let result = restored.lookup("cafe", Verbosity::Top, 1);
+        assert_eq!(result[0].term, "café");
+        assert_eq!(result[0].count, 20);
     }
 
     #[test]
