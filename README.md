@@ -12,7 +12,7 @@ Rust implementation of the [SymSpell](https://github.com/wolfgarbe/SymSpell) alg
 
 - **Single-word correction** (`lookup`) — find the closest matching dictionary word within a given edit distance
 - **Multi-word correction** (`lookup_compound`) — correct entire sentences, handling word splits, joins, and replacements. Supports bigram frequency dictionaries for context-aware ranking
-- **Word segmentation** (`word_segmentation`) — split concatenated words into their components (e.g. `"thequickbrownfox"` → `"the quick brown fox"`)
+- **Word segmentation** (`word_segmentation`) — split concatenated words and correct typos (e.g. `"hellowrold"` → `"hello world"`). Use distance zero to preserve spelling
 - **WebAssembly support** — compile to WASM for use in JavaScript/browser environments
 - **Configurable string handling** — pluggable string strategies for ASCII transliteration or full Unicode support
 

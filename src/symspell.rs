@@ -1,4 +1,3 @@
-use std::cmp;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashSet, VecDeque};
@@ -459,8 +458,8 @@ impl<T: StringStrategy> SymSpell<T> {
         vec![result]
     }
 
-    /// Divides a string into words by inserting missing spaces at the appropriate positions
-    ///
+    /// Splits the input into words and corrects spelling within each word.
+    /// Use distance zero to insert spaces without changing spelling.
     ///
     /// # Arguments
     ///
@@ -477,73 +476,99 @@ impl<T: StringStrategy> SymSpell<T> {
     /// symspell.word_segmentation("itwas", 2);
     /// ```
     pub fn word_segmentation(&self, input: &str, max_edit_distance: i64) -> Composition {
-        let input = self.string_strategy.prepare(input);
-        let asize = self.string_strategy.len(&input);
-
-        let mut ci: usize = 0;
-        let mut compositions: Vec<Composition> = vec![Composition::empty(); asize];
-
-        for j in 0..asize {
-            let imax = cmp::min(asize - j, self.max_length as usize);
-            for i in 1..=imax {
-                let mut part = self.string_strategy.slice(&input, j, j + i);
-
-                let mut sep_len = 0;
-                let mut top_ed: i64 = 0;
-
-                let first_char = self.string_strategy.at(&part, 0).unwrap();
-                if first_char.is_whitespace() {
-                    part = self.string_strategy.remove(&part, 0);
-                } else {
-                    sep_len = 1;
-                }
-
-                top_ed += part.len() as i64;
-
-                part = part.replace(" ", "");
-
-                top_ed -= part.len() as i64;
-
-                let results = self.lookup(&part, Verbosity::Top, max_edit_distance);
-
-                let top_prob_log = if !results.is_empty() && results[0].distance == 0 {
-                    (results[0].count as f64 / self.corpus_word_count as f64).log10()
-                } else {
-                    top_ed += part.len() as i64;
-                    (10.0 / (self.corpus_word_count as f64 * 10.0f64.powf(part.len() as f64)))
-                        .log10()
-                };
-
-                let di = (i + ci) % asize;
-                // set values in first loop
-                if j == 0 {
-                    compositions[i - 1] = Composition {
-                        segmented_string: part.to_owned(),
-                        distance_sum: top_ed,
-                        prob_log_sum: top_prob_log,
-                    };
-                } else if i as i64 == self.max_length
-                    || (((compositions[ci].distance_sum + top_ed == compositions[di].distance_sum)
-                        || (compositions[ci].distance_sum + sep_len + top_ed
-                            == compositions[di].distance_sum))
-                        && (compositions[di].prob_log_sum
-                            < compositions[ci].prob_log_sum + top_prob_log))
-                    || (compositions[ci].distance_sum + sep_len + top_ed
-                        < compositions[di].distance_sum)
-                {
-                    compositions[di] = Composition {
-                        segmented_string: format!("{} {}", compositions[ci].segmented_string, part),
-                        distance_sum: compositions[ci].distance_sum + sep_len + top_ed,
-                        prob_log_sum: compositions[ci].prob_log_sum + top_prob_log,
-                    };
-                }
-            }
-            if j != 0 {
-                ci += 1;
-            }
-            ci = if ci == asize { 0 } else { ci };
+        self.check_distance(max_edit_distance).unwrap();
+        let prepared = self.string_strategy.prepare(input);
+        let input = prepared.trim();
+        if input.is_empty() {
+            return Composition::empty();
         }
-        compositions[ci].to_owned()
+        let corpus_log = (self.corpus_word_count as f64).log10();
+        let len = input.chars().count();
+        if self.words.is_empty() {
+            return Composition {
+                segmented_string: input.to_owned(),
+                distance_sum: len as i64,
+                prob_log_sum: 1.0 - len as f64 - corpus_log,
+            };
+        }
+
+        // Store only the last word and predecessor of each best prefix.
+        // Reconstruct the sentence once, after scoring all possible boundaries.
+        #[derive(Default, Clone)]
+        struct Step {
+            previous: usize,
+            word: String,
+            distance: i64,
+            spelling_edits: i64,
+            probability: f64,
+        }
+        let mut best = vec![None; len + 1];
+        best[0] = Some(Step::default());
+        let max_len = (self.max_length + max_edit_distance) as usize;
+        for (start, (offset, ch)) in input.char_indices().enumerate() {
+            let Some(prefix) = &best[start] else { continue };
+            let mut cost = prefix.distance + i64::from(start != 0 && !ch.is_whitespace());
+            let probability = prefix.probability;
+            let prior_edits = prefix.spelling_edits;
+            let mut part = String::new();
+            let mut part_len = 0;
+            for (i, c) in input[offset..].chars().enumerate() {
+                if c.is_whitespace() {
+                    cost += i64::from(i != 0);
+                    continue;
+                }
+                part_len += 1;
+                if part_len > max_len {
+                    break;
+                }
+                part.push(c);
+                let end = start + i + 1;
+                let current = &mut best[end];
+                let limit = current.as_ref().map_or(max_edit_distance, |s| {
+                    max_edit_distance.min(s.distance - cost)
+                });
+                if limit < 0 {
+                    continue;
+                }
+                let suggestion = self.lookup(&part, Verbosity::Top, limit).pop();
+                let (edits, log_prob) = match &suggestion {
+                    Some(s) => (s.distance, (s.count as f64).log10() - corpus_log),
+                    None => (part_len as i64, 1.0 - part_len as f64 - corpus_log),
+                };
+                let distance = cost + edits;
+                let score = probability + log_prob;
+                // On equal cost, prefer inserting a space to changing a word.
+                let spelling_edits = prior_edits + edits;
+                if current.as_ref().is_none_or(|s| {
+                    (distance, spelling_edits) < (s.distance, s.spelling_edits)
+                        || ((distance, spelling_edits) == (s.distance, s.spelling_edits)
+                            && score > s.probability)
+                }) {
+                    *current = Some(Step {
+                        previous: start,
+                        word: suggestion.map_or_else(|| part.clone(), |s| s.term),
+                        distance,
+                        spelling_edits,
+                        probability: score,
+                    });
+                }
+            }
+        }
+
+        let last = best[len].as_ref().unwrap();
+        let mut words = Vec::new();
+        let mut end = len;
+        while end > 0 {
+            let step = best[end].as_ref().unwrap();
+            words.push(step.word.as_str());
+            end = step.previous;
+        }
+        words.reverse();
+        Composition {
+            segmented_string: words.join(" "),
+            distance_sum: last.distance,
+            prob_log_sum: last.probability,
+        }
     }
 
     fn create_dictionary_entry<K>(&mut self, key: K, count: i64) -> bool
@@ -999,6 +1024,46 @@ mod tests {
         let mut sym_spell = SymSpell::<UnicodeStringStrategy>::default();
         let result = sym_spell.load_bigram_dictionary_line("hello world notanumber", 0, 2, " ");
         assert!(!result);
+    }
+
+    #[test]
+    fn segmentation_corrects_typos_and_counts_spaces() {
+        let speller = dictionary(&["hello 100", "world 80"]);
+        for (input, distance) in [
+            ("helloworld", 1),
+            ("hellowrold", 2),
+            ("helllo world", 1),
+            ("hello world", 0),
+        ] {
+            let result = speller.word_segmentation(input, 1);
+            assert_eq!(result.segmented_string, "hello world", "{input}");
+            assert_eq!(result.distance_sum, distance, "{input}");
+        }
+        let result = speller.word_segmentation("wrold", 0);
+        assert_eq!(result.segmented_string, "wrold");
+        assert_eq!(result.distance_sum, 5);
+    }
+
+    #[test]
+    fn segmentation_handles_empty_inputs_and_unicode() {
+        let speller = dictionary(&["café 20", "日本 10"]);
+        for input in ["", "  "] {
+            let result = speller.word_segmentation(input, 2);
+            assert_eq!(result.segmented_string, "");
+            assert_eq!(result.distance_sum, 0);
+            assert_eq!(result.prob_log_sum, 0.0);
+        }
+        let result = speller.word_segmentation("cafe日本", 1);
+        assert_eq!(result.segmented_string, "café 日本");
+        assert_eq!(result.distance_sum, 2);
+        for input in ["é", "🦊"] {
+            let result = speller.word_segmentation(input, 0);
+            assert_eq!(result.distance_sum, 1);
+            assert_eq!(result.segmented_string, input);
+        }
+        let result = dictionary(&[]).word_segmentation("日本", 1);
+        assert_eq!(result.segmented_string, "日本");
+        assert_eq!(result.distance_sum, 2);
     }
 
     #[test]

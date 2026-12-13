@@ -219,11 +219,12 @@ mod tests {
         .unwrap();
         assert_eq!(result.term, expected);
 
-        let sentence = "whereinfo";
+        let sentence = "wherinfo";
         let expected = "where info";
         let result: crate::composition::Composition =
             serde_wasm_bindgen::from_value(speller.word_segmentation(sentence, 2).unwrap())
                 .unwrap();
         assert_eq!(result.segmented_string, expected);
+        assert_eq!(result.distance_sum, 2);
     }
 }
