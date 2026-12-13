@@ -72,15 +72,19 @@ impl StringStrategy for UnicodeStringStrategy {
     }
 
     fn len(&self, s: &str) -> usize {
-        s.chars().count()
+        if s.is_ascii() {
+            s.len()
+        } else {
+            s.chars().count()
+        }
     }
 
     fn remove(&self, s: &str, index: usize) -> String {
-        s.chars()
-            .enumerate()
-            .filter(|(ii, _)| ii != &index)
-            .map(|(_, ch)| ch)
-            .collect()
+        let mut result = s.to_owned();
+        if let Some((offset, _)) = s.char_indices().nth(index) {
+            result.remove(offset);
+        }
+        result
     }
 
     fn slice(&self, s: &str, start: usize, end: usize) -> String {

@@ -1,11 +1,10 @@
-use std::cmp;
 use std::collections::HashMap;
-use std::collections::HashSet;
-use std::collections::hash_map::DefaultHasher;
+use std::collections::hash_map::{DefaultHasher, Entry};
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::sync::Arc;
 
 use crate::composition::Composition;
 use crate::edit_distance;
@@ -19,14 +18,18 @@ pub enum Verbosity {
     All,
 }
 
+const DEFAULT_DISTANCE: i64 = 2;
+const DEFAULT_PREFIX_LENGTH: i64 = 7;
+
 #[derive(derive_builder::Builder, PartialEq)]
+#[builder(build_fn(validate = "Self::validate"))]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SymSpell<T: StringStrategy> {
     /// Maximum edit distance for doing lookups.
-    #[builder(default = "2")]
+    #[builder(default = "DEFAULT_DISTANCE")]
     max_dictionary_edit_distance: i64,
     /// The length of word prefixes used for spell checking.
-    #[builder(default = "7")]
+    #[builder(default = "DEFAULT_PREFIX_LENGTH")]
     prefix_length: i64,
     /// The minimum frequency count for dictionary words to be considered correct spellings.
     #[builder(default = "1")]
@@ -44,9 +47,9 @@ pub struct SymSpell<T: StringStrategy> {
     #[builder(default = "0", setter(skip))]
     max_length: i64,
     #[builder(default = "HashMap::new()", setter(skip))]
-    deletes: HashMap<u64, Vec<Box<str>>>,
+    deletes: HashMap<u64, Vec<Arc<str>>>,
     #[builder(default = "HashMap::new()", setter(skip))]
-    words: HashMap<Box<str>, i64>,
+    words: HashMap<Arc<str>, i64>,
     #[builder(default = "HashMap::new()", setter(skip))]
     bigrams: HashMap<Box<str>, i64>,
     #[builder(default = "i64::MAX", setter(skip))]
@@ -55,14 +58,50 @@ pub struct SymSpell<T: StringStrategy> {
     string_strategy: T,
 }
 
+impl<T: StringStrategy> SymSpellBuilder<T> {
+    fn validate(&self) -> Result<(), String> {
+        let distance = self
+            .max_dictionary_edit_distance
+            .unwrap_or(DEFAULT_DISTANCE);
+        if distance < 0 || self.count_threshold.is_some_and(|count| count < 0) {
+            return Err("edit distance and count threshold must be nonnegative".into());
+        }
+        if self.prefix_length.unwrap_or(DEFAULT_PREFIX_LENGTH) <= distance {
+            return Err("prefix_length must exceed max_dictionary_edit_distance".into());
+        }
+        Ok(())
+    }
+}
+
 impl<T: StringStrategy> Default for SymSpell<T> {
     fn default() -> SymSpell<T> {
         SymSpellBuilder::default().build().unwrap()
     }
 }
 
+fn read_dictionary(corpus: &str, mut load_line: impl FnMut(&str)) -> bool {
+    let Ok(file) = File::open(corpus) else {
+        return false;
+    };
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else {
+            return false;
+        };
+        load_line(&line);
+    }
+    true
+}
+
 impl<T: StringStrategy> SymSpell<T> {
+    pub(crate) fn check_distance(&self, distance: i64) -> Result<(), &'static str> {
+        if !(0..=self.max_dictionary_edit_distance).contains(&distance) {
+            return Err("max_edit_distance must be between 0 and max_dictionary_edit_distance");
+        }
+        Ok(())
+    }
+
     /// Load multiple dictionary entries from a file of word/frequency count pairs.
+    /// Returns false on I/O errors. Malformed lines are skipped.
     ///
     /// # Arguments
     ///
@@ -77,21 +116,13 @@ impl<T: StringStrategy> SymSpell<T> {
         count_index: i64,
         separator: &str,
     ) -> bool {
-        if !Path::new(corpus).exists() {
-            return false;
-        }
-
-        let file = File::open(corpus).expect("file not found");
-        let sr = BufReader::new(file);
-
-        for line in sr.lines() {
-            let line_str = line.unwrap();
-            self.load_dictionary_line(&line_str, term_index, count_index, separator);
-        }
-        true
+        read_dictionary(corpus, |line| {
+            self.load_dictionary_line(line, term_index, count_index, separator);
+        })
     }
 
     /// Load single dictionary entry from word/frequency count pair.
+    /// Returns false for missing fields or invalid counts.
     ///
     /// # Arguments
     ///
@@ -106,22 +137,16 @@ impl<T: StringStrategy> SymSpell<T> {
         count_index: i64,
         separator: &str,
     ) -> bool {
-        let line_parts: Vec<&str> = line.split(separator).collect();
-        if line_parts.len() >= 2 {
-            let key = self
-                .string_strategy
-                .prepare(line_parts[term_index as usize]);
-            let count = match line_parts[count_index as usize].parse::<i64>() {
-                Ok(c) => c,
-                Err(_) => return false,
-            };
-
-            self.create_dictionary_entry(key, count);
-        }
+        let Some((key, count)) = self.parse_entry(line, term_index, count_index, separator, false)
+        else {
+            return false;
+        };
+        self.create_dictionary_entry(key, count);
         true
     }
 
     /// Load multiple bigram entries from a file of bigram/frequency count pairs.
+    /// Returns false on I/O errors. Malformed lines are skipped.
     ///
     /// # Arguments
     ///
@@ -136,19 +161,13 @@ impl<T: StringStrategy> SymSpell<T> {
         count_index: i64,
         separator: &str,
     ) -> bool {
-        if !Path::new(corpus).exists() {
-            return false;
-        }
-        let file = File::open(corpus).expect("file not found");
-        let sr = BufReader::new(file);
-        for line in sr.lines() {
-            let line_str = line.unwrap();
-            self.load_bigram_dictionary_line(&line_str, term_index, count_index, separator);
-        }
-        true
+        read_dictionary(corpus, |line| {
+            self.load_bigram_dictionary_line(line, term_index, count_index, separator);
+        })
     }
 
     /// Load single dictionary entry from bigram/frequency count pair.
+    /// Returns false for missing fields or invalid counts.
     ///
     /// # Arguments
     ///
@@ -163,29 +182,48 @@ impl<T: StringStrategy> SymSpell<T> {
         count_index: i64,
         separator: &str,
     ) -> bool {
-        let line_parts: Vec<&str> = line.split(separator).collect();
-        let line_parts_len = if separator == " " { 3 } else { 2 };
-        if line_parts.len() >= line_parts_len {
-            let key = if separator == " " {
-                self.string_strategy.prepare(&format!(
-                    "{} {}",
-                    line_parts[term_index as usize],
-                    line_parts[(term_index + 1) as usize]
-                ))
-            } else {
-                self.string_strategy
-                    .prepare(line_parts[term_index as usize])
-            };
-            let count = match line_parts[count_index as usize].parse::<i64>() {
-                Ok(c) => c,
-                Err(_) => return false,
-            };
-            self.bigrams.insert(key.into_boxed_str(), count);
-            if count < self.bigram_min_count {
-                self.bigram_min_count = count;
-            }
-        }
+        let Some((key, count)) =
+            self.parse_entry(line, term_index, count_index, separator, separator == " ")
+        else {
+            return false;
+        };
+        self.bigrams.insert(key.into_boxed_str(), count);
+        self.bigram_min_count = self.bigram_min_count.min(count);
         true
+    }
+
+    fn parse_entry(
+        &self,
+        line: &str,
+        term_index: i64,
+        count_index: i64,
+        separator: &str,
+        two_words: bool,
+    ) -> Option<(String, i64)> {
+        if term_index == count_index
+            || (two_words && term_index.checked_add(1) == Some(count_index))
+        {
+            return None;
+        }
+        let mut fields = line.split(separator);
+        let count = fields
+            .clone()
+            .nth(usize::try_from(count_index).ok()?)?
+            .parse()
+            .ok()?;
+        let first = fields
+            .nth(usize::try_from(term_index).ok()?)
+            .filter(|s| !s.is_empty())?;
+        if count < 0 {
+            return None;
+        }
+        let key = if two_words {
+            let second = fields.next().filter(|s| !s.is_empty())?;
+            self.string_strategy.prepare(&format!("{first} {second}"))
+        } else {
+            self.string_strategy.prepare(first)
+        };
+        Some((key, count))
     }
 
     /// Find suggested spellings for a given input word, using the maximum
@@ -194,7 +232,7 @@ impl<T: StringStrategy> SymSpell<T> {
     /// # Arguments
     ///
     /// * `input` - The word being spell checked.
-    /// * `verbosity` - The value controlling the quantity/closeness of the retuned suggestions.
+    /// * `verbosity` - The value controlling the quantity/closeness of the returned suggestions.
     /// * `max_edit_distance` - The maximum edit distance between input and suggested words.
     ///
     /// # Examples
@@ -212,195 +250,93 @@ impl<T: StringStrategy> SymSpell<T> {
         verbosity: Verbosity,
         max_edit_distance: i64,
     ) -> Vec<Suggestion> {
-        if max_edit_distance > self.max_dictionary_edit_distance {
-            panic!("max_edit_distance is bigger than max_dictionary_edit_distance");
-        }
+        self.check_distance(max_edit_distance).unwrap();
 
-        let mut suggestions: Vec<Suggestion> = Vec::new();
-
-        let prep_input = self.string_strategy.prepare(input);
-        let input = prep_input.as_str();
+        let prepared = self.string_strategy.prepare(input);
+        let input = prepared.as_str();
         let input_len = self.string_strategy.len(input) as i64;
-
-        if input_len - self.max_dictionary_edit_distance > self.max_length {
+        let mut suggestions = Vec::new();
+        if input_len - max_edit_distance > self.max_length {
             return suggestions;
         }
 
-        let mut hashset1: HashSet<String> = HashSet::new();
-        let mut hashset2: HashSet<String> = HashSet::new();
-
-        if self.words.contains_key(input) {
-            let suggestion_count = self.words[input];
-            suggestions.push(Suggestion::new(input, 0, suggestion_count));
-
+        if let Some(&count) = self
+            .words
+            .get(input)
+            .filter(|&&c| c >= self.count_threshold)
+        {
+            suggestions.push(Suggestion::new(input, 0, count));
             if verbosity != Verbosity::All {
                 return suggestions;
             }
         }
-
-        hashset2.insert(input.to_string());
-
-        let mut max_edit_distance2 = max_edit_distance;
-        let mut candidate_pointer = 0;
-        let mut candidates = Vec::new();
-
-        let mut input_prefix_len = input_len;
-
-        if input_prefix_len > self.prefix_length {
-            input_prefix_len = self.prefix_length;
-            candidates.push(
-                self.string_strategy
-                    .slice(input, 0, input_prefix_len as usize),
-            );
-        } else {
-            candidates.push(input.to_string());
+        if max_edit_distance == 0 {
+            return suggestions;
         }
 
-        while candidate_pointer < candidates.len() {
-            let candidate = candidates[candidate_pointer].clone();
-            candidate_pointer += 1;
-            let candidate_len = self.string_strategy.len(&candidate) as i64;
-            let length_diff = input_prefix_len - candidate_len;
+        let prefix_len = input_len.min(self.prefix_length);
+        let prefix = self.string_strategy.slice(input, 0, prefix_len as usize);
+        let mut candidates = VecDeque::from([prefix]);
+        let mut seen_deletes = HashSet::new();
+        let mut seen_words = HashSet::new();
+        let mut limit = max_edit_distance;
 
-            if length_diff > max_edit_distance2 {
-                if verbosity == Verbosity::All {
-                    continue;
-                }
+        // Visit deletes breadth-first. Once a closer match lowers the limit,
+        // deeper candidates can no longer improve Top or Closest.
+        while let Some(candidate) = candidates.pop_front() {
+            let candidate_len = self.string_strategy.len(&candidate) as i64;
+            let depth = prefix_len - candidate_len;
+            if depth > limit {
                 break;
             }
 
-            if let Some(dict_suggestions) = self.deletes.get(&self.get_string_hash(&candidate)) {
-                for suggestion in dict_suggestions {
-                    let suggestion_len = self.string_strategy.len(suggestion) as i64;
-
-                    if suggestion.as_ref() == input {
-                        continue;
-                    }
-
-                    if (suggestion_len - input_len).abs() > max_edit_distance2
-                        || suggestion_len < candidate_len
-                        || (suggestion_len == candidate_len
-                            && suggestion.as_ref() != candidate.as_str())
+            if let Some(words) = self.deletes.get(&self.get_string_hash(&candidate)) {
+                for word in words {
+                    let term = word.as_ref();
+                    let len = self.string_strategy.len(term) as i64;
+                    if term == input
+                        || (len - input_len).abs() > limit
+                        || len.min(self.prefix_length) - candidate_len > limit
+                        || !seen_words.insert(term)
                     {
                         continue;
                     }
 
-                    let sugg_prefix_len = cmp::min(suggestion_len, self.prefix_length);
-
-                    if sugg_prefix_len > input_prefix_len
-                        && sugg_prefix_len - candidate_len > max_edit_distance2
-                    {
-                        continue;
-                    }
-
-                    let distance;
-
-                    if candidate_len == 0 {
-                        distance = cmp::max(input_len, suggestion_len);
-
-                        if distance > max_edit_distance2 || hashset2.contains(suggestion.as_ref()) {
-                            continue;
-                        }
-                        hashset2.insert(suggestion.to_string());
-                    } else if suggestion_len == 1 {
-                        distance = if !input.contains(&self.string_strategy.slice(suggestion, 0, 1))
-                        {
-                            input_len
-                        } else {
-                            input_len - 1
-                        };
-
-                        if distance > max_edit_distance2 || hashset2.contains(suggestion.as_ref()) {
-                            continue;
-                        }
-
-                        hashset2.insert(suggestion.to_string());
-                    } else if self.has_different_suffix(
-                        max_edit_distance,
-                        input,
-                        input_len,
-                        candidate_len,
-                        suggestion,
-                        suggestion_len,
-                    ) {
-                        continue;
+                    let distance = if candidate_len == 0 {
+                        input_len.max(len)
                     } else {
-                        if verbosity != Verbosity::All
-                            && !self.delete_in_suggestion_prefix(
-                                &candidate,
-                                candidate_len,
-                                suggestion,
-                                suggestion_len,
-                            )
-                        {
-                            continue;
-                        }
-
-                        if hashset2.contains(suggestion.as_ref()) {
-                            continue;
-                        }
-                        hashset2.insert(suggestion.to_string());
-
-                        distance = edit_distance::distance(input, suggestion, max_edit_distance2);
-
-                        if distance < 0 {
-                            continue;
-                        }
+                        edit_distance::distance(input, term, limit)
+                    };
+                    if distance < 0 || distance > limit {
+                        continue;
                     }
 
-                    if distance <= max_edit_distance2 {
-                        let suggestion_count = self.words[suggestion];
-                        let si = Suggestion::new(suggestion.as_ref(), distance, suggestion_count);
-
-                        if !suggestions.is_empty() {
-                            match verbosity {
-                                Verbosity::Closest => {
-                                    if distance < max_edit_distance2 {
-                                        suggestions.clear();
-                                    }
-                                }
-                                Verbosity::Top => {
-                                    if distance < max_edit_distance2
-                                        || suggestion_count > suggestions[0].count
-                                    {
-                                        max_edit_distance2 = distance;
-                                        suggestions[0] = si;
-                                    }
-                                    continue;
-                                }
-                                _ => (),
+                    let count = self.words[term];
+                    if verbosity != Verbosity::All {
+                        if distance < limit {
+                            suggestions.clear();
+                            limit = distance;
+                        } else if verbosity == Verbosity::Top && !suggestions.is_empty() {
+                            if suggestions[0].count >= count {
+                                continue;
                             }
+                            suggestions.clear();
                         }
-
-                        if verbosity != Verbosity::All {
-                            max_edit_distance2 = distance;
-                        }
-
-                        suggestions.push(si);
                     }
+                    suggestions.push(Suggestion::new(term, distance, count));
                 }
             }
 
-            if length_diff < max_edit_distance && candidate_len <= self.prefix_length {
-                if verbosity != Verbosity::All && length_diff >= max_edit_distance2 {
-                    continue;
-                }
-
+            if depth < limit {
                 for i in 0..candidate_len {
                     let delete = self.string_strategy.remove(&candidate, i as usize);
-
-                    if !hashset1.contains(&delete) {
-                        hashset1.insert(delete.clone());
-                        candidates.push(delete);
+                    if seen_deletes.insert(delete.clone()) {
+                        candidates.push_back(delete);
                     }
                 }
             }
         }
-
-        if suggestions.len() > 1 {
-            suggestions.sort();
-        }
-
+        suggestions.sort();
         suggestions
     }
 
@@ -422,234 +358,116 @@ impl<T: StringStrategy> SymSpell<T> {
     /// symspell.lookup_compound("whereis th elove", 2);
     /// ```
     pub fn lookup_compound(&self, input: &str, edit_distance_max: i64) -> Vec<Suggestion> {
-        //parse input string into single terms
-        let term_list1 = self.parse_words(&self.string_strategy.prepare(input));
+        self.check_distance(edit_distance_max).unwrap();
+        let prepared = self.string_strategy.prepare(input).to_lowercase();
+        let mut parts: Vec<Suggestion> = Vec::new();
+        let mut previous = None;
 
-        // let mut suggestions_previous_term: Vec<Suggestion> = Vec::new();                  //suggestions for a single term
-        let mut suggestions: Vec<Suggestion>;
-        let mut suggestion_parts: Vec<Suggestion> = Vec::new();
+        for term in prepared.split_whitespace() {
+            let single = self.lookup(term, Verbosity::Top, edit_distance_max).pop();
+            let term_len = self.string_strategy.len(term);
+            // The integer estimate 10 / 10^length is zero for all longer words.
+            let unknown_count = i64::from(term_len == 1);
 
-        //translate every term to its best suggestion, otherwise it remains unchanged
-        let mut last_combi = false;
-
-        for (i, term) in term_list1.iter().enumerate() {
-            suggestions = self.lookup(term, Verbosity::Top, edit_distance_max);
-
-            //combi check, always before split
-            if i > 0 && !last_combi {
-                let mut suggestions_combi: Vec<Suggestion> = self.lookup(
-                    &format!("{}{}", term_list1[i - 1], term_list1[i]),
-                    Verbosity::Top,
-                    edit_distance_max,
-                );
-
-                if !suggestions_combi.is_empty() {
-                    let best1 = suggestion_parts[suggestion_parts.len() - 1].clone();
-                    let best2 = if !suggestions.is_empty() {
-                        suggestions[0].clone()
-                    } else {
-                        Suggestion::new(
-                            term_list1[1].as_str(),
-                            edit_distance_max + 1,
-                            10 / (10i64).pow(self.string_strategy.len(&term_list1[i]) as u32),
-                        )
-                    };
-
-                    //if (suggestions_combi[0].distance + 1 < DamerauLevenshteinDistance(term_list1[i - 1] + " " + term_list1[i], best1.term + " " + best2.term))
-                    let distance1 = best1.distance + best2.distance;
-
-                    if (distance1 >= 0)
-                        && (suggestions_combi[0].distance + 1 < distance1
-                            || (suggestions_combi[0].distance + 1 == distance1
-                                && (suggestions_combi[0].count
-                                    > best1.count / self.corpus_word_count * best2.count)))
+            if let Some(prev) = previous.take() {
+                let joined = format!("{prev}{term}");
+                if let Some(mut combined) = self
+                    .lookup(&joined, Verbosity::Top, edit_distance_max)
+                    .pop()
+                {
+                    let last = parts.last_mut().unwrap();
+                    let (distance, count) = single
+                        .as_ref()
+                        .map_or((edit_distance_max + 1, unknown_count), |s| {
+                            (s.distance, s.count)
+                        });
+                    combined.distance += 1; // removed space
+                    let separate_distance = last.distance + distance;
+                    if combined.distance < separate_distance
+                        || (combined.distance == separate_distance
+                            && i128::from(combined.count) * i128::from(self.corpus_word_count)
+                                > i128::from(last.count) * i128::from(count))
                     {
-                        suggestions_combi[0].distance += 1;
-                        let last_i = suggestion_parts.len() - 1;
-                        suggestion_parts[last_i] = suggestions_combi[0].clone();
-                        last_combi = true;
+                        *last = combined;
                         continue;
                     }
                 }
             }
-            last_combi = false;
+            previous = Some(term);
 
-            //alway split terms without suggestion / never split terms with suggestion ed=0 / never split single char terms
-            if !suggestions.is_empty()
-                && ((suggestions[0].distance == 0)
-                    || (self.string_strategy.len(&term_list1[i]) == 1))
-            {
-                //choose best suggestion
-                suggestion_parts.push(suggestions[0].clone());
-            } else {
-                let mut suggestion_split_best = if !suggestions.is_empty() {
-                    //add original term
-                    suggestions[0].clone()
-                } else {
-                    //if no perfect suggestion, split word into pairs
-                    Suggestion::empty()
+            if let Some(exact @ Suggestion { distance: 0, .. }) = single {
+                parts.push(exact);
+                continue;
+            }
+
+            // Both halves must be within reach of a dictionary word.
+            let limit = (self.max_length + edit_distance_max) as usize;
+            let mut best = single.clone();
+            for j in term_len.saturating_sub(limit).max(1)..term_len.min(limit + 1) {
+                let first = self.string_strategy.slice(term, 0, j);
+                let Some(left) = self.lookup(&first, Verbosity::Top, edit_distance_max).pop()
+                else {
+                    continue;
                 };
-
-                let term_length = self.string_strategy.len(&term_list1[i]);
-
-                if term_length > 1 {
-                    for j in 1..term_length {
-                        let part1 = self.string_strategy.slice(&term_list1[i], 0, j);
-                        let part2 = self.string_strategy.slice(&term_list1[i], j, term_length);
-
-                        let mut suggestion_split = Suggestion::empty();
-
-                        let suggestions1 = self.lookup(&part1, Verbosity::Top, edit_distance_max);
-
-                        if !suggestions1.is_empty() {
-                            let suggestions2 =
-                                self.lookup(&part2, Verbosity::Top, edit_distance_max);
-
-                            if !suggestions2.is_empty() {
-                                //select best suggestion for split pair
-                                suggestion_split.term =
-                                    format!("{} {}", suggestions1[0].term, suggestions2[0].term);
-
-                                let mut distance2 = edit_distance::distance(
-                                    &term_list1[i],
-                                    &format!("{} {}", suggestions1[0].term, suggestions2[0].term),
-                                    edit_distance_max,
-                                );
-
-                                if distance2 < 0 {
-                                    distance2 = edit_distance_max + 1;
-                                }
-
-                                if !suggestion_split_best.term.is_empty() {
-                                    if distance2 > suggestion_split_best.distance {
-                                        continue;
-                                    }
-                                    if distance2 < suggestion_split_best.distance {
-                                        suggestion_split_best = Suggestion::empty();
-                                    }
-                                }
-                                let count2: i64 = match self.bigrams.get(&*suggestion_split.term) {
-                                    Some(&bigram_frequency) => {
-                                        // increase count, if split
-                                        // corrections are part of or
-                                        // identical to input single term
-                                        // correction exists
-                                        if !suggestions.is_empty() {
-                                            let best_si = &suggestions[0];
-                                            // # alternatively remove the
-                                            // # single term from
-                                            // # suggestion_split, but then
-                                            // # other splittings could win
-                                            if suggestion_split.term == term_list1[i] {
-                                                // # make count bigger than
-                                                // # count of single term
-                                                // # correction
-                                                cmp::max(bigram_frequency, best_si.count + 2)
-                                            } else if suggestions1[0].term == best_si.term
-                                                || suggestions2[0].term == best_si.term
-                                            {
-                                                // # make count bigger than
-                                                // # count of single term
-                                                // # correction
-                                                cmp::max(bigram_frequency, best_si.count + 1)
-                                            } else {
-                                                bigram_frequency
-                                            }
-                                        // no single term correction exists
-                                        } else if suggestion_split.term == term_list1[i] {
-                                            cmp::max(
-                                                bigram_frequency,
-                                                cmp::max(
-                                                    suggestions1[0].count,
-                                                    suggestions2[0].count,
-                                                ) + 2,
-                                            )
-                                        } else {
-                                            bigram_frequency
-                                        }
-                                    }
-                                    None => {
-                                        // The Naive Bayes probability of
-                                        // the word combination is the
-                                        // product of the two word
-                                        // probabilities: P(AB)=P(A)*P(B)
-                                        // use it to estimate the frequency
-                                        // count of the combination, which
-                                        // then is used to rank/select the
-                                        // best splitting variant
-                                        cmp::min(
-                                            self.bigram_min_count,
-                                            ((suggestions1[0].count as f64)
-                                                / (self.corpus_word_count as f64)
-                                                * (suggestions2[0].count as f64))
-                                                as i64,
-                                        )
-                                    }
-                                };
-                                suggestion_split.distance = distance2;
-                                suggestion_split.count = count2;
-
-                                //early termination of split
-                                if suggestion_split_best.term.is_empty()
-                                    || suggestion_split.count > suggestion_split_best.count
-                                {
-                                    suggestion_split_best = suggestion_split.clone();
-                                }
-                            }
+                let second = self.string_strategy.suffix(term, j);
+                let Some(right) = self
+                    .lookup(&second, Verbosity::Top, edit_distance_max)
+                    .pop()
+                else {
+                    continue;
+                };
+                let split = format!("{} {}", left.term, right.term);
+                let mut distance = edit_distance::distance(term, &split, edit_distance_max);
+                if distance < 0 {
+                    distance = edit_distance_max + 1;
+                }
+                if best.as_ref().is_some_and(|s| distance > s.distance) {
+                    continue;
+                }
+                let count = match self.bigrams.get(split.as_str()) {
+                    Some(&frequency) => match &single {
+                        // Favor a known bigram that retains the single-word correction.
+                        Some(s) if left.term == s.term || right.term == s.term => {
+                            frequency.max(s.count.saturating_add(1))
                         }
+                        _ => frequency,
+                    },
+                    None => {
+                        // Estimate the joint frequency assuming independent words.
+                        let estimate =
+                            left.count as f64 / self.corpus_word_count as f64 * right.count as f64;
+                        self.bigram_min_count.min(estimate as i64)
                     }
-
-                    if !suggestion_split_best.term.is_empty() {
-                        //select best suggestion for split pair
-                        suggestion_parts.push(suggestion_split_best.clone());
-                    } else {
-                        let mut si = Suggestion::empty();
-                        // NOTE: this effectively clamps si_count to a certain minimum value, which it can't go below
-                        let si_count: f64 = 10f64
-                            / ((10i64)
-                                .saturating_pow(self.string_strategy.len(&term_list1[i]) as u32))
-                                as f64;
-
-                        si.term = term_list1[i].clone();
-                        si.count = si_count as i64;
-                        si.distance = edit_distance_max + 1;
-                        suggestion_parts.push(si);
-                    }
-                } else {
-                    let mut si = Suggestion::empty();
-                    // NOTE: this effectively clamps si_count to a certain minimum value, which it can't go below
-                    let si_count: f64 = 10f64
-                        / ((10i64).saturating_pow(self.string_strategy.len(&term_list1[i]) as u32))
-                            as f64;
-
-                    si.term = term_list1[i].clone();
-                    si.count = si_count as i64;
-                    si.distance = edit_distance_max + 1;
-                    suggestion_parts.push(si);
+                };
+                if best
+                    .as_ref()
+                    .is_none_or(|s| distance < s.distance || count > s.count)
+                {
+                    best = Some(Suggestion::new(split, distance, count));
                 }
             }
+            parts.push(
+                best.unwrap_or_else(|| Suggestion::new(term, edit_distance_max + 1, unknown_count)),
+            );
         }
 
-        let mut suggestion = Suggestion::empty();
-
-        let mut tmp_count: f64 = self.corpus_word_count as f64;
-
-        let mut s = "".to_string();
-        for si in suggestion_parts {
-            s.push_str(&si.term);
-            s.push(' ');
-            tmp_count *= si.count as f64 / self.corpus_word_count as f64;
+        let mut parts = parts.into_iter();
+        let mut result = parts.next().unwrap_or_else(Suggestion::empty);
+        if parts.len() > 0 {
+            let mut count = result.count as f64;
+            for part in parts {
+                result.term.push(' ');
+                result.term.push_str(&part.term);
+                count *= part.count as f64 / self.corpus_word_count as f64;
+            }
+            result.count = count as i64;
         }
-
-        suggestion.term = s.trim().to_string();
-        suggestion.count = tmp_count as i64;
-        suggestion.distance = edit_distance::distance(input, &suggestion.term, 2i64.pow(31) - 1);
-
-        vec![suggestion]
+        result.distance = edit_distance::distance(input, &result.term, i64::MAX);
+        vec![result]
     }
 
-    /// Divides a string into words by inserting missing spaces at the appropriate positions
-    ///
+    /// Splits the input into words and corrects spelling within each word.
+    /// Use distance zero to insert spaces without changing spelling.
     ///
     /// # Arguments
     ///
@@ -666,247 +484,153 @@ impl<T: StringStrategy> SymSpell<T> {
     /// symspell.word_segmentation("itwas", 2);
     /// ```
     pub fn word_segmentation(&self, input: &str, max_edit_distance: i64) -> Composition {
-        let input = self.string_strategy.prepare(input);
-        let asize = self.string_strategy.len(&input);
-
-        let mut ci: usize = 0;
-        let mut compositions: Vec<Composition> = vec![Composition::empty(); asize];
-
-        for j in 0..asize {
-            let imax = cmp::min(asize - j, self.max_length as usize);
-            for i in 1..=imax {
-                let mut part = self.string_strategy.slice(&input, j, j + i);
-
-                let mut sep_len = 0;
-                let mut top_ed: i64 = 0;
-
-                let first_char = self.string_strategy.at(&part, 0).unwrap();
-                if first_char.is_whitespace() {
-                    part = self.string_strategy.remove(&part, 0);
-                } else {
-                    sep_len = 1;
-                }
-
-                top_ed += part.len() as i64;
-
-                part = part.replace(" ", "");
-
-                top_ed -= part.len() as i64;
-
-                let results = self.lookup(&part, Verbosity::Top, max_edit_distance);
-
-                let top_prob_log = if !results.is_empty() && results[0].distance == 0 {
-                    (results[0].count as f64 / self.corpus_word_count as f64).log10()
-                } else {
-                    top_ed += part.len() as i64;
-                    (10.0 / (self.corpus_word_count as f64 * 10.0f64.powf(part.len() as f64)))
-                        .log10()
-                };
-
-                let di = (i + ci) % asize;
-                // set values in first loop
-                if j == 0 {
-                    compositions[i - 1] = Composition {
-                        segmented_string: part.to_owned(),
-                        distance_sum: top_ed,
-                        prob_log_sum: top_prob_log,
-                    };
-                } else if i as i64 == self.max_length
-                    || (((compositions[ci].distance_sum + top_ed == compositions[di].distance_sum)
-                        || (compositions[ci].distance_sum + sep_len + top_ed
-                            == compositions[di].distance_sum))
-                        && (compositions[di].prob_log_sum
-                            < compositions[ci].prob_log_sum + top_prob_log))
-                    || (compositions[ci].distance_sum + sep_len + top_ed
-                        < compositions[di].distance_sum)
-                {
-                    compositions[di] = Composition {
-                        segmented_string: format!("{} {}", compositions[ci].segmented_string, part),
-                        distance_sum: compositions[ci].distance_sum + sep_len + top_ed,
-                        prob_log_sum: compositions[ci].prob_log_sum + top_prob_log,
-                    };
-                }
-            }
-            if j != 0 {
-                ci += 1;
-            }
-            ci = if ci == asize { 0 } else { ci };
+        self.check_distance(max_edit_distance).unwrap();
+        let prepared = self.string_strategy.prepare(input);
+        let input = prepared.trim();
+        if input.is_empty() {
+            return Composition::empty();
         }
-        compositions[ci].to_owned()
+        let corpus_log = (self.corpus_word_count as f64).log10();
+        let len = input.chars().count();
+        if self.max_length == 0 {
+            return Composition {
+                segmented_string: input.to_owned(),
+                distance_sum: len as i64,
+                prob_log_sum: 1.0 - len as f64 - corpus_log,
+            };
+        }
+
+        // Store only the last word and predecessor of each best prefix.
+        // Reconstruct the sentence once, after scoring all possible boundaries.
+        #[derive(Default, Clone)]
+        struct Step {
+            previous: usize,
+            word: String,
+            distance: i64,
+            spelling_edits: i64,
+            probability: f64,
+        }
+        let mut best = vec![None; len + 1];
+        best[0] = Some(Step::default());
+        let max_len = (self.max_length + max_edit_distance) as usize;
+        for (start, (offset, ch)) in input.char_indices().enumerate() {
+            let Some(prefix) = &best[start] else { continue };
+            let mut cost = prefix.distance + i64::from(start != 0 && !ch.is_whitespace());
+            let probability = prefix.probability;
+            let prior_edits = prefix.spelling_edits;
+            let mut part = String::new();
+            let mut part_len = 0;
+            for (i, c) in input[offset..].chars().enumerate() {
+                if c.is_whitespace() {
+                    cost += i64::from(i != 0);
+                    continue;
+                }
+                part_len += 1;
+                if part_len > max_len {
+                    break;
+                }
+                part.push(c);
+                let end = start + i + 1;
+                let current = &mut best[end];
+                let limit = current.as_ref().map_or(max_edit_distance, |s| {
+                    max_edit_distance.min(s.distance - cost)
+                });
+                if limit < 0 {
+                    continue;
+                }
+                let suggestion = self.lookup(&part, Verbosity::Top, limit).pop();
+                let (edits, log_prob) = match &suggestion {
+                    Some(s) => (s.distance, (s.count as f64).log10() - corpus_log),
+                    None => (part_len as i64, 1.0 - part_len as f64 - corpus_log),
+                };
+                let distance = cost + edits;
+                let score = probability + log_prob;
+                // On equal cost, prefer inserting a space to changing a word.
+                let spelling_edits = prior_edits + edits;
+                if current.as_ref().is_none_or(|s| {
+                    (distance, spelling_edits) < (s.distance, s.spelling_edits)
+                        || ((distance, spelling_edits) == (s.distance, s.spelling_edits)
+                            && score > s.probability)
+                }) {
+                    *current = Some(Step {
+                        previous: start,
+                        word: suggestion.map_or_else(|| part.clone(), |s| s.term),
+                        distance,
+                        spelling_edits,
+                        probability: score,
+                    });
+                }
+            }
+        }
+
+        let last = best[len].as_ref().unwrap();
+        let mut words = Vec::new();
+        let mut end = len;
+        while end > 0 {
+            let step = best[end].as_ref().unwrap();
+            words.push(step.word.as_str());
+            end = step.previous;
+        }
+        words.reverse();
+        Composition {
+            segmented_string: words.join(" "),
+            distance_sum: last.distance,
+            prob_log_sum: last.probability,
+        }
     }
 
-    fn delete_in_suggestion_prefix(
-        &self,
-        delete: &str,
-        delete_len: i64,
-        suggestion: &str,
-        suggestion_len: i64,
-    ) -> bool {
-        if delete_len == 0 {
-            return true;
-        }
-        let suggestion_len = if self.prefix_length < suggestion_len {
-            self.prefix_length
-        } else {
-            suggestion_len
+    fn create_dictionary_entry(&mut self, key: String, count: i64) {
+        // Keep counts for rare words, but index them only once they qualify.
+        let key: Arc<str> = key.into();
+        let total = match self.words.entry(Arc::clone(&key)) {
+            Entry::Occupied(mut entry) => {
+                let previous = *entry.get();
+                let total = previous.saturating_add(count);
+                entry.insert(total);
+                if previous >= self.count_threshold {
+                    return;
+                }
+                total
+            }
+            Entry::Vacant(entry) => *entry.insert(count),
         };
-        let mut j = 0;
-        for i in 0..delete_len {
-            let del_char = self.string_strategy.at(delete, i as isize).unwrap();
-            while j < suggestion_len
-                && del_char != self.string_strategy.at(suggestion, j as isize).unwrap()
-            {
-                j += 1;
-            }
-
-            if j == suggestion_len {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn create_dictionary_entry<K>(&mut self, key: K, count: i64) -> bool
-    where
-        K: Clone + AsRef<str> + Into<String>,
-    {
-        if count < self.count_threshold {
-            return false;
+        if total < self.count_threshold {
+            return;
         }
 
-        let key_clone = key.clone().into().into_boxed_str();
-
-        match self.words.get(key.as_ref()) {
-            Some(i) => {
-                let updated_count = if i64::MAX - i > count {
-                    i + count
-                } else {
-                    i64::MAX
-                };
-                self.words.insert(key_clone, updated_count);
-                return false;
-            }
-            None => {
-                self.words.insert(key_clone, count);
-            }
+        let len = self.string_strategy.len(&key) as i64;
+        self.max_length = self.max_length.max(len);
+        if self.max_dictionary_edit_distance == 0 {
+            return;
         }
 
-        let key_len = self.string_strategy.len(key.as_ref());
-
-        if key_len as i64 > self.max_length {
-            self.max_length = key_len as i64;
-        }
-
-        let edits = self.edits_prefix(key.as_ref());
-
-        for delete in edits {
-            let delete_hash = self.get_string_hash(&delete);
-
+        let prefix = self
+            .string_strategy
+            .slice(&key, 0, len.min(self.prefix_length) as usize);
+        let mut deletes = HashSet::new();
+        self.edits(&prefix, self.max_dictionary_edit_distance, &mut deletes);
+        for hash in deletes {
             self.deletes
-                .entry(delete_hash)
-                .and_modify(|e| e.push(key.clone().into().into_boxed_str()))
-                .or_insert_with(|| vec![key.clone().into().into_boxed_str()]);
-        }
-
-        true
-    }
-
-    fn edits_prefix(&self, key: &str) -> HashSet<String> {
-        let mut hash_set = HashSet::new();
-
-        let key_len = self.string_strategy.len(key) as i64;
-
-        if key_len <= self.max_dictionary_edit_distance {
-            hash_set.insert("".to_string());
-        }
-
-        if key_len > self.prefix_length {
-            let shortened_key = self
-                .string_strategy
-                .slice(key, 0, self.prefix_length as usize);
-            hash_set.insert(shortened_key.clone());
-            self.edits(&shortened_key, 0, &mut hash_set);
-        } else {
-            hash_set.insert(key.to_string());
-            self.edits(key, 0, &mut hash_set);
-        };
-
-        hash_set
-    }
-
-    fn edits(&self, word: &str, edit_distance: i64, delete_words: &mut HashSet<String>) {
-        let edit_distance = edit_distance + 1;
-        let word_len = self.string_strategy.len(word);
-
-        if word_len > 1 {
-            for i in 0..word_len {
-                let delete = self.string_strategy.remove(word, i);
-
-                if !delete_words.contains(&delete) {
-                    delete_words.insert(delete.clone());
-
-                    if edit_distance < self.max_dictionary_edit_distance {
-                        self.edits(&delete, edit_distance, delete_words);
-                    }
-                }
-            }
+                .entry(hash)
+                .or_insert_with(|| Vec::with_capacity(1))
+                .push(Arc::clone(&key));
         }
     }
 
-    fn has_different_suffix(
-        &self,
-        max_edit_distance: i64,
-        input: &str,
-        input_len: i64,
-        candidate_len: i64,
-        suggestion: &str,
-        suggestion_len: i64,
-    ) -> bool {
-        // handles the shortcircuit of min_distance
-        // assignment when first boolean expression
-        // evaluates to false
-        let min = if self.prefix_length - max_edit_distance == candidate_len {
-            cmp::min(input_len, suggestion_len) - self.prefix_length
-        } else {
-            0
-        };
-
-        (self.prefix_length - max_edit_distance == candidate_len)
-            && (((min - self.prefix_length) > 1)
-                && (self
-                    .string_strategy
-                    .suffix(input, (input_len + 1 - min) as usize)
-                    != self
-                        .string_strategy
-                        .suffix(suggestion, (suggestion_len + 1 - min) as usize)))
-            || ((min > 0)
-                && (self.string_strategy.at(input, (input_len - min) as isize)
-                    != self
-                        .string_strategy
-                        .at(suggestion, (suggestion_len - min) as isize))
-                && ((self
-                    .string_strategy
-                    .at(input, (input_len - min - 1) as isize)
-                    != self
-                        .string_strategy
-                        .at(suggestion, (suggestion_len - min) as isize))
-                    || (self.string_strategy.at(input, (input_len - min) as isize)
-                        != self
-                            .string_strategy
-                            .at(suggestion, (suggestion_len - min - 1) as isize))))
+    fn edits(&self, word: &str, remaining: i64, hashes: &mut HashSet<u64>) {
+        if !hashes.insert(self.get_string_hash(word)) || remaining == 0 {
+            return;
+        }
+        for i in 0..self.string_strategy.len(word) {
+            let delete = self.string_strategy.remove(word, i);
+            self.edits(&delete, remaining - 1, hashes);
+        }
     }
 
     fn get_string_hash(&self, s: &str) -> u64 {
         let mut hasher = DefaultHasher::new();
         s.hash(&mut hasher);
         hasher.finish()
-    }
-
-    fn parse_words(&self, text: &str) -> Vec<String> {
-        text.to_lowercase()
-            .split_whitespace()
-            .map(|s| s.to_string())
-            .collect()
     }
 }
 
@@ -915,11 +639,207 @@ mod tests {
     use super::*;
     use crate::string_strategy::UnicodeStringStrategy;
 
+    fn english() -> &'static SymSpell<UnicodeStringStrategy> {
+        static ENGLISH: std::sync::OnceLock<SymSpell<UnicodeStringStrategy>> =
+            std::sync::OnceLock::new();
+        ENGLISH.get_or_init(|| {
+            let mut speller = SymSpell::default();
+            assert!(speller.load_dictionary("data/frequency_dictionary_en_82_765.txt", 0, 1, " "));
+            speller
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ascii_strategy_normalizes_dictionary_and_queries() {
+        let mut speller = SymSpell::<crate::AsciiStringStrategy>::default();
+        speller.load_dictionary_line("café 10", 0, 1, " ");
+        assert_eq!(speller.lookup("café", Verbosity::Top, 0)[0].term, "cafe");
+        assert_eq!(speller.lookup_compound("café", 0)[0].term, "cafe");
+        assert_eq!(
+            speller.word_segmentation("cafécafe", 0).segmented_string,
+            "cafe cafe"
+        );
+    }
+
+    #[test]
+    fn validates_dictionary_settings_including_defaults() {
+        let mut builder = SymSpellBuilder::<UnicodeStringStrategy>::default();
+        assert!(builder.prefix_length(2).build().is_err());
+        assert!(builder.prefix_length(3).build().is_ok());
+        assert!(builder.max_dictionary_edit_distance(-1).build().is_err());
+        assert!(
+            builder
+                .max_dictionary_edit_distance(0)
+                .prefix_length(1)
+                .build()
+                .is_ok()
+        );
+        assert!(builder.count_threshold(-1).build().is_err());
+        assert!(
+            SymSpellBuilder::<UnicodeStringStrategy>::default()
+                .max_dictionary_edit_distance(7)
+                .build()
+                .is_err()
+        );
+    }
+
+    fn dictionary(lines: &[&str]) -> SymSpell<UnicodeStringStrategy> {
+        let mut speller = SymSpell::default();
+        for line in lines {
+            assert!(speller.load_dictionary_line(line, 0, 1, " "));
+        }
+        speller
+    }
+
+    #[test]
+    fn threshold_and_duplicate_counts_do_not_duplicate_suggestions() {
+        let mut speller = SymSpellBuilder::<UnicodeStringStrategy>::default()
+            .count_threshold(2)
+            .build()
+            .unwrap();
+        speller.load_dictionary_line("low 1", 0, 1, " ");
+        assert!(speller.lookup("low", Verbosity::Top, 0).is_empty());
+        assert!(speller.lookup("low", Verbosity::All, 1).is_empty());
+        speller.load_dictionary_line("low 1", 0, 1, " ");
+        assert_eq!(speller.lookup("low", Verbosity::Top, 0)[0].count, 2);
+        speller.load_dictionary_line("low 1", 0, 1, " ");
+        assert_eq!(speller.lookup("low", Verbosity::Top, 0)[0].count, 3);
+        assert_eq!(speller.lookup("lo", Verbosity::All, 1)[0].term, "low");
+        for line in ["cat 2", "cat 3"] {
+            speller.load_dictionary_line(line, 0, 1, " ");
+        }
+        let result = speller.lookup("bat", Verbosity::All, 1);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].count, 5);
+        speller.load_dictionary_line("cat 9223372036854775807", 0, 1, " ");
+        assert_eq!(speller.lookup("cat", Verbosity::Top, 0)[0].count, i64::MAX);
+    }
+
+    #[test]
+    fn exact_only_dictionary_needs_no_delete_index() {
+        let mut speller = SymSpellBuilder::<UnicodeStringStrategy>::default()
+            .max_dictionary_edit_distance(0)
+            .build()
+            .unwrap();
+        speller.load_dictionary_line("word 10", 0, 1, " ");
+        assert!(speller.deletes.is_empty());
+        assert_eq!(speller.lookup("word", Verbosity::All, 0).len(), 1);
+        assert!(speller.lookup("wrod", Verbosity::All, 0).is_empty());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serialized_dictionary_retains_fuzzy_matches_and_counts() {
+        let speller = dictionary(&["café 20", "cake 10"]);
+        let json = serde_json::to_string(&speller).unwrap();
+        let restored: SymSpell<UnicodeStringStrategy> = serde_json::from_str(&json).unwrap();
+        let result = restored.lookup("cafe", Verbosity::Top, 1);
+        assert_eq!(result[0].term, "café");
+        assert_eq!(result[0].count, 20);
+    }
+
+    #[test]
+    fn ranks_closest_and_all_by_distance_then_descending_frequency() {
+        let speller = dictionary(&["cat 100", "bat 10", "mat 30", "cats 200"]);
+        for (verbosity, expected) in [
+            (Verbosity::Top, vec!["cat"]),
+            (Verbosity::Closest, vec!["cat", "mat", "bat"]),
+            (Verbosity::All, vec!["cat", "mat", "bat", "cats"]),
+        ] {
+            let result = speller.lookup("hat", verbosity, 2);
+            assert_eq!(
+                result.iter().map(|s| s.term.as_str()).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn lookup_matches_full_distance_across_prefix_boundary() {
+        let mut speller = SymSpellBuilder::<UnicodeStringStrategy>::default()
+            .prefix_length(3)
+            .build()
+            .unwrap();
+        let terms = [
+            "a",
+            "ab",
+            "ba",
+            "abc",
+            "cab",
+            "aabb",
+            "café",
+            "cafe",
+            "abcdef",
+            "abdcéf",
+            "日本語",
+        ];
+        for (i, term) in terms.iter().enumerate() {
+            speller.load_dictionary_line(&format!("{term} {}", i + 1), 0, 1, " ");
+        }
+        for input in [
+            "", "a", "aa", "ca", "abc", "cab", "cfaé", "abdcef", "abéf", "日本",
+        ] {
+            for limit in 0..=2 {
+                let mut expected = terms
+                    .iter()
+                    .filter_map(|&term| {
+                        let d = strsim::damerau_levenshtein(input, term) as i64;
+                        (d <= limit).then_some((term, d))
+                    })
+                    .collect::<Vec<_>>();
+                expected.sort_by_key(|&(term, d)| (d, std::cmp::Reverse(speller.words[term])));
+                let actual = speller.lookup(input, Verbosity::All, limit);
+                assert_eq!(
+                    actual
+                        .iter()
+                        .map(|s| (s.term.as_str(), s.distance))
+                        .collect::<Vec<_>>(),
+                    expected,
+                    "{input} at {limit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn joins_long_unknown_tokens_without_overflow() {
+        let tail = "b".repeat(64);
+        let speller = dictionary(&[&format!("abc{tail} 5")]);
+        let result = speller.lookup_compound(&format!("abc {tail}"), 2);
+        assert_eq!(result[0].term, format!("abc{tail}"));
+        assert_eq!(result[0].distance, 1);
+    }
+
+    #[test]
+    fn breaks_join_ties_by_estimated_frequency() {
+        let speller = dictionary(&["in 8469404971", "to 12136980858", "int 54000221"]);
+        assert_eq!(speller.lookup_compound("in t", 2)[0].term, "in to");
+        assert_eq!(english().lookup_compound("the ory", 2)[0].term, "the or");
+        let speller = dictionary(&["in 10", "to 20", "int 5"]);
+        assert_eq!(speller.lookup_compound("in t", 2)[0].term, "int");
+    }
+
+    #[test]
+    fn single_compound_term_preserves_count() {
+        let speller = dictionary(&["word 63"]);
+        assert_eq!(speller.lookup_compound("word", 2)[0].count, 63);
+    }
+
+    #[test]
+    fn compound_handles_empty_input_and_saturated_bigram_boosts() {
+        let mut speller = dictionary(&["a 9223372036854775807", "b 1"]);
+        speller.load_bigram_dictionary_line("a b 10", 0, 2, " ");
+        assert_eq!(speller.lookup_compound("ab", 1)[0].count, i64::MAX);
+        let empty = speller.lookup_compound("", 1);
+        assert_eq!(empty[0].term, "");
+        assert_eq!(empty[0].count, 0);
+    }
+
     #[test]
     fn test_lookup_compound_overflow() {
         let edit_distance_max = 2;
-        let mut sym_spell = SymSpell::<UnicodeStringStrategy>::default();
-        sym_spell.load_dictionary("./data/frequency_dictionary_en_82_765.txt", 0, 1, " ");
+        let sym_spell = english();
 
         let string_causing_overflow = "aaaaaaaaaaaaaaaaaaa";
         // This causes a multiplication overflow in 0.4.0
@@ -929,8 +849,7 @@ mod tests {
     #[test]
     fn test_lookup_compound() {
         let edit_distance_max = 2;
-        let mut sym_spell = SymSpell::<UnicodeStringStrategy>::default();
-        sym_spell.load_dictionary("./data/frequency_dictionary_en_82_765.txt", 0, 1, " ");
+        let sym_spell = english();
 
         let typo = "whereis th elove";
         let correction = "whereas the love";
@@ -993,13 +912,13 @@ mod tests {
     fn test_lookup_compound_with_bigrams() {
         let edit_distance_max = 2;
         let mut sym_spell = SymSpell::<UnicodeStringStrategy>::default();
-        sym_spell.load_dictionary("./data/frequency_dictionary_en_82_765.txt", 0, 1, " ");
-        sym_spell.load_bigram_dictionary(
+        assert!(sym_spell.load_dictionary("./data/frequency_dictionary_en_82_765.txt", 0, 1, " "));
+        assert!(sym_spell.load_bigram_dictionary(
             "./data/frequency_bigramdictionary_en_243_342.txt",
             0,
             2,
             " ",
-        );
+        ));
         let typo = "Can yu readthis";
         let correction = "can you read this";
         let results = sym_spell.lookup_compound(typo, edit_distance_max);
@@ -1011,8 +930,7 @@ mod tests {
 
     #[test]
     fn test_lookup_top() {
-        let mut sym_spell = SymSpell::<UnicodeStringStrategy>::default();
-        sym_spell.load_dictionary("./data/frequency_dictionary_en_82_765.txt", 0, 1, " ");
+        let sym_spell = english();
 
         let results = sym_spell.lookup("roket", Verbosity::Top, 2);
         assert_eq!(1, results.len());
@@ -1027,8 +945,7 @@ mod tests {
 
     #[test]
     fn test_lookup_all() {
-        let mut sym_spell = SymSpell::<UnicodeStringStrategy>::default();
-        sym_spell.load_dictionary("./data/frequency_dictionary_en_82_765.txt", 0, 1, " ");
+        let sym_spell = english();
 
         let results = sym_spell.lookup("roket", Verbosity::All, 2);
         assert!(results.len() > 1);
@@ -1039,8 +956,7 @@ mod tests {
 
     #[test]
     fn test_lookup_closest() {
-        let mut sym_spell = SymSpell::<UnicodeStringStrategy>::default();
-        sym_spell.load_dictionary("./data/frequency_dictionary_en_82_765.txt", 0, 1, " ");
+        let sym_spell = english();
 
         let results = sym_spell.lookup("roket", Verbosity::Closest, 2);
         assert!(!results.is_empty());
@@ -1051,8 +967,7 @@ mod tests {
 
     #[test]
     fn test_lookup_no_match() {
-        let mut sym_spell = SymSpell::<UnicodeStringStrategy>::default();
-        sym_spell.load_dictionary("./data/frequency_dictionary_en_82_765.txt", 0, 1, " ");
+        let sym_spell = english();
 
         let results = sym_spell.lookup("xzxzxzxz", Verbosity::Top, 2);
         assert!(results.is_empty());
@@ -1060,8 +975,7 @@ mod tests {
 
     #[test]
     fn test_lookup_empty_input() {
-        let mut sym_spell = SymSpell::<UnicodeStringStrategy>::default();
-        sym_spell.load_dictionary("./data/frequency_dictionary_en_82_765.txt", 0, 1, " ");
+        let sym_spell = english();
 
         // empty input with edit distance 2 matches short words (e.g. "a", "i")
         let results = sym_spell.lookup("", Verbosity::Top, 2);
@@ -1071,6 +985,51 @@ mod tests {
         // empty input with edit distance 0 matches nothing
         let results = sym_spell.lookup("", Verbosity::Top, 0);
         assert!(results.is_empty());
+    }
+
+    #[test]
+    fn rejects_missing_or_invalid_dictionary_columns() {
+        let mut speller = SymSpell::<UnicodeStringStrategy>::default();
+        for (line, term, count) in [
+            ("word", 0, 1),
+            ("word -1", 0, 1),
+            ("word 1", -1, 1),
+            ("word 1", 0, 2),
+            ("word 1", 2, 1),
+            (" 1", 0, 1),
+        ] {
+            assert!(!speller.load_dictionary_line(line, term, count, " "));
+        }
+        for (line, term, count) in [
+            ("a b", 0, 2),
+            ("a 1", 0, 1),
+            ("a b 1", 2, 2),
+            ("a b 1", 0, -1),
+            ("a b 1", i64::MAX, 2),
+            ("a  1", 0, 2),
+        ] {
+            assert!(!speller.load_bigram_dictionary_line(line, term, count, " "));
+        }
+        assert!(speller.words.is_empty());
+        assert!(speller.bigrams.is_empty());
+    }
+
+    #[test]
+    fn loads_custom_columns_and_separators() {
+        let mut speller = SymSpell::<UnicodeStringStrategy>::default();
+        assert!(speller.load_dictionary_line("5|café", 1, 0, "|"));
+        assert!(speller.load_bigram_dictionary_line("7 café noir", 1, 0, " "));
+        assert!(speller.load_bigram_dictionary_line("café crème\t9", 0, 1, "\t"));
+        assert_eq!(speller.words["café"], 5);
+        assert_eq!(speller.bigrams["café noir"], 7);
+        assert_eq!(speller.bigrams["café crème"], 9);
+    }
+
+    #[test]
+    fn dictionary_read_errors_return_false() {
+        let mut speller = SymSpell::<UnicodeStringStrategy>::default();
+        assert!(!speller.load_dictionary("data", 0, 1, " "));
+        assert!(!speller.load_bigram_dictionary("data", 0, 2, " "));
     }
 
     #[test]
@@ -1102,10 +1061,49 @@ mod tests {
     }
 
     #[test]
+    fn segmentation_corrects_typos_and_counts_spaces() {
+        let speller = dictionary(&["hello 100", "world 80"]);
+        for (input, distance) in [
+            ("helloworld", 1),
+            ("hellowrold", 2),
+            ("helllo world", 1),
+            ("hello world", 0),
+        ] {
+            let result = speller.word_segmentation(input, 1);
+            assert_eq!(result.segmented_string, "hello world", "{input}");
+            assert_eq!(result.distance_sum, distance, "{input}");
+        }
+        let result = speller.word_segmentation("wrold", 0);
+        assert_eq!(result.segmented_string, "wrold");
+        assert_eq!(result.distance_sum, 5);
+    }
+
+    #[test]
+    fn segmentation_handles_empty_inputs_and_unicode() {
+        let speller = dictionary(&["café 20", "日本 10"]);
+        for input in ["", "  "] {
+            let result = speller.word_segmentation(input, 2);
+            assert_eq!(result.segmented_string, "");
+            assert_eq!(result.distance_sum, 0);
+            assert_eq!(result.prob_log_sum, 0.0);
+        }
+        let result = speller.word_segmentation("cafe日本", 1);
+        assert_eq!(result.segmented_string, "café 日本");
+        assert_eq!(result.distance_sum, 2);
+        for input in ["é", "🦊"] {
+            let result = speller.word_segmentation(input, 0);
+            assert_eq!(result.distance_sum, 1);
+            assert_eq!(result.segmented_string, input);
+        }
+        let result = dictionary(&[]).word_segmentation("日本", 1);
+        assert_eq!(result.segmented_string, "日本");
+        assert_eq!(result.distance_sum, 2);
+    }
+
+    #[test]
     fn test_word_segmentation() {
         let edit_distance_max = 2;
-        let mut sym_spell = SymSpell::<UnicodeStringStrategy>::default();
-        sym_spell.load_dictionary("./data/frequency_dictionary_en_82_765.txt", 0, 1, " ");
+        let sym_spell = english();
 
         let typo = "thequickbrownfoxjumpsoverthelazydog";
         let correction = "the quick brown fox jumps over the lazy dog";

@@ -3,18 +3,11 @@ use crate::symspell::{SymSpell, SymSpellBuilder, Verbosity};
 use std::str;
 use wasm_bindgen::prelude::*;
 
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct JSSuggestion {
-    term: String,
-    distance: i32,
-    count: i32,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct JSComposition {
-    segmented_string: String,
-    distance_sum: i32,
-    prob_log_sum: f32,
+fn js_suggestions(suggestions: &[crate::Suggestion]) -> Result<Vec<JsValue>, JsValue> {
+    suggestions
+        .iter()
+        .map(|s| serde_wasm_bindgen::to_value(s).map_err(Into::into))
+        .collect()
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -29,6 +22,32 @@ pub struct DictParams {
     term_index: i32,
     count_index: i32,
     separator: String,
+}
+
+fn load_lines(
+    input: &[u8],
+    args: &JsValue,
+    mut load: impl FnMut(&str, i64, i64, &str) -> bool,
+) -> Result<(), JsValue> {
+    let params: DictParams = serde_wasm_bindgen::from_value(args.clone())
+        .map_err(|_| JsValue::from("Unable to parse arguments"))?;
+    let corpus = str::from_utf8(input).map_err(|_| JsValue::from("Invalid UTF-8"))?;
+    for (i, line) in corpus.lines().enumerate() {
+        if !line.trim().is_empty()
+            && !load(
+                line,
+                params.term_index.into(),
+                params.count_index.into(),
+                &params.separator,
+            )
+        {
+            return Err(JsValue::from(format!(
+                "Invalid dictionary entry on line {}",
+                i + 1
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[wasm_bindgen(js_name = SymSpell)]
@@ -53,42 +72,17 @@ impl JSSymSpell {
         Ok(JSSymSpell { symspell })
     }
 
-    // Expose numeric params as i32 and cast to i64 is required bc BigInt doesn'tplay well in some
-    // browsers.
     pub fn load_dictionary(&mut self, input: &[u8], args: &JsValue) -> Result<(), JsValue> {
-        let params: DictParams = serde_wasm_bindgen::from_value(args.clone())
-            .map_err(|_| JsValue::from("Unable to parse arguments"))?;
-
-        let corpus = str::from_utf8(input).map_err(|_| JsValue::from("Invalid UTF-8"))?;
-
-        for line in corpus.lines() {
-            self.symspell.load_dictionary_line(
-                line,
-                params.term_index as i64,
-                params.count_index as i64,
-                &params.separator,
-            );
-        }
-        Ok(())
+        load_lines(input, args, |line, term, count, sep| {
+            self.symspell.load_dictionary_line(line, term, count, sep)
+        })
     }
 
-    // Expose numeric params as i32 and cast to i64 is required bc BigInt doesn'tplay well in some
-    // browsers.
     pub fn load_bigram_dictionary(&mut self, input: &[u8], args: &JsValue) -> Result<(), JsValue> {
-        let params: DictParams = serde_wasm_bindgen::from_value(args.clone())
-            .map_err(|_| JsValue::from("Unable to parse arguments"))?;
-
-        let corpus = str::from_utf8(input).map_err(|_| JsValue::from("Invalid UTF-8"))?;
-
-        for line in corpus.lines() {
-            self.symspell.load_bigram_dictionary_line(
-                line,
-                params.term_index as i64,
-                params.count_index as i64,
-                &params.separator,
-            );
-        }
-        Ok(())
+        load_lines(input, args, |line, term, count, sep| {
+            self.symspell
+                .load_bigram_dictionary_line(line, term, count, sep)
+        })
     }
 
     pub fn lookup_compound(
@@ -96,18 +90,9 @@ impl JSSymSpell {
         input: &str,
         edit_distance: i32,
     ) -> Result<Vec<JsValue>, JsValue> {
+        self.symspell.check_distance(edit_distance.into())?;
         let res = self.symspell.lookup_compound(input, edit_distance as i64);
-        Ok(res
-            .into_iter()
-            .map(|sugg| {
-                let temp = JSSuggestion {
-                    term: sugg.term,
-                    distance: sugg.distance as i32,
-                    count: sugg.count as i32,
-                };
-                serde_wasm_bindgen::to_value(&temp).unwrap()
-            })
-            .collect())
+        js_suggestions(&res)
     }
 
     pub fn lookup(
@@ -116,6 +101,7 @@ impl JSSymSpell {
         verbosity: i8,
         max_edit_distance: i32,
     ) -> Result<Vec<JsValue>, JsValue> {
+        self.symspell.check_distance(max_edit_distance.into())?;
         let sym_verbosity = match verbosity {
             0 => Verbosity::Top,
             1 => Verbosity::All,
@@ -127,17 +113,7 @@ impl JSSymSpell {
             .symspell
             .lookup(input, sym_verbosity, max_edit_distance as i64);
 
-        Ok(res
-            .into_iter()
-            .map(|sugg| {
-                let temp = JSSuggestion {
-                    term: sugg.term,
-                    distance: sugg.distance as i32,
-                    count: sugg.count as i32,
-                };
-                serde_wasm_bindgen::to_value(&temp).unwrap()
-            })
-            .collect())
+        js_suggestions(&res)
     }
 
     pub fn word_segmentation(
@@ -145,16 +121,11 @@ impl JSSymSpell {
         input: &str,
         max_edit_distance: i32,
     ) -> Result<JsValue, JsValue> {
+        self.symspell.check_distance(max_edit_distance.into())?;
         let seg = self
             .symspell
             .word_segmentation(input, max_edit_distance as i64);
-        let res = JSComposition {
-            segmented_string: seg.segmented_string,
-            distance_sum: seg.distance_sum as i32,
-            prob_log_sum: seg.prob_log_sum as f32,
-        };
-
-        Ok(serde_wasm_bindgen::to_value(&res).unwrap())
+        serde_wasm_bindgen::to_value(&seg).map_err(Into::into)
     }
 }
 
@@ -164,6 +135,50 @@ mod tests {
     use wasm_bindgen_test::*;
 
     wasm_bindgen_test_configure!(run_in_browser);
+
+    #[wasm_bindgen_test]
+    fn invalid_arguments_return_errors() {
+        let mut speller = JSSymSpell {
+            symspell: SymSpell::default(),
+        };
+        for d in [-1, 3] {
+            assert!(speller.lookup("cat", 0, d).is_err());
+            assert!(speller.lookup_compound("cat", d).is_err());
+            assert!(speller.word_segmentation("cat", d).is_err());
+        }
+        assert!(speller.lookup("cat", 3, 0).is_err());
+        let args = serde_wasm_bindgen::to_value(&DictParams {
+            term_index: 0,
+            count_index: 1,
+            separator: " ".into(),
+        })
+        .unwrap();
+        assert!(speller.load_dictionary(b"cat bad", &args).is_err());
+        assert!(speller.load_bigram_dictionary(b"cat", &args).is_err());
+        assert!(speller.load_dictionary(&[0xff], &args).is_err());
+    }
+
+    #[wasm_bindgen_test]
+    fn large_counts_are_returned_as_javascript_numbers() {
+        let mut speller = JSSymSpell {
+            symspell: SymSpell::default(),
+        };
+        speller
+            .symspell
+            .load_dictionary_line("the 23135851162", 0, 1, " ");
+        for result in [
+            speller.lookup("the", 0, 1).unwrap(),
+            speller.lookup_compound("the", 1).unwrap(),
+        ] {
+            let suggestion: crate::Suggestion =
+                serde_wasm_bindgen::from_value(result[0].clone()).unwrap();
+            assert_eq!(suggestion.count, 23_135_851_162);
+        }
+        speller
+            .symspell
+            .load_dictionary_line("huge 9007199254740992", 0, 1, " ");
+        assert!(speller.lookup("huge", 0, 1).is_err());
+    }
 
     #[wasm_bindgen_test]
     fn test_sentence() {
@@ -198,17 +213,18 @@ mod tests {
             .unwrap();
         let sentence = "wher";
         let expected = "where";
-        let result: JSSuggestion = serde_wasm_bindgen::from_value(
+        let result: crate::Suggestion = serde_wasm_bindgen::from_value(
             speller.lookup_compound(sentence, 1).unwrap()[0].clone(),
         )
         .unwrap();
         assert_eq!(result.term, expected);
 
-        let sentence = "whereinfo";
+        let sentence = "wherinfo";
         let expected = "where info";
-        let result: JSComposition =
+        let result: crate::composition::Composition =
             serde_wasm_bindgen::from_value(speller.word_segmentation(sentence, 2).unwrap())
                 .unwrap();
         assert_eq!(result.segmented_string, expected);
+        assert_eq!(result.distance_sum, 2);
     }
 }

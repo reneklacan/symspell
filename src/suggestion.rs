@@ -1,7 +1,10 @@
 use std::cmp::Ordering;
 
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    any(feature = "serde", target_arch = "wasm32"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct Suggestion {
     pub term: String,
     pub distance: i64,
@@ -30,7 +33,7 @@ impl Ord for Suggestion {
     fn cmp(&self, other: &Suggestion) -> Ordering {
         let distance_cmp = self.distance.cmp(&other.distance);
         if distance_cmp == Ordering::Equal {
-            return self.count.cmp(&other.count);
+            return other.count.cmp(&self.count);
         }
         distance_cmp
     }

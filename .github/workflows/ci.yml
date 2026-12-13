@@ -47,3 +47,4 @@ jobs:
       - uses: browser-actions/setup-firefox@v1
       - run: wasm-pack test --firefox --headless -- --locked --all-features --lib
       - run: wasm-pack build --release --target nodejs -- --locked
+      - run: node tests/wasm.cjs

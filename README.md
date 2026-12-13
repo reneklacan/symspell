@@ -12,7 +12,7 @@ Rust implementation of the [SymSpell](https://github.com/wolfgarbe/SymSpell) alg
 
 - **Single-word correction** (`lookup`) — find the closest matching dictionary word within a given edit distance
 - **Multi-word correction** (`lookup_compound`) — correct entire sentences, handling word splits, joins, and replacements. Supports bigram frequency dictionaries for context-aware ranking
-- **Word segmentation** (`word_segmentation`) — split concatenated words into their components (e.g. `"thequickbrownfox"` → `"the quick brown fox"`)
+- **Word segmentation** (`word_segmentation`) — split concatenated words and correct typos (e.g. `"hellowrold"` → `"hello world"`). Use distance zero to preserve spelling
 - **WebAssembly support** — compile to WASM for use in JavaScript/browser environments
 - **Configurable string handling** — pluggable string strategies for ASCII transliteration or full Unicode support
 
@@ -64,6 +64,10 @@ let mut symspell: SymSpell<AsciiStringStrategy> = SymSpellBuilder::default()
     .unwrap();
 ```
 
+The builder requires a nonnegative edit distance and count threshold. The prefix length must exceed the maximum dictionary edit distance. Pass a query distance between zero and that maximum, inclusive.
+
+Repeated dictionary rows add to a word’s frequency. A word becomes searchable once its total reaches the threshold. Results are ordered by distance, then by highest frequency.
+
 ### String Strategy
 
 String strategy is abstraction for string manipulation, for example preprocessing.
@@ -101,6 +105,8 @@ symspell.load_bigram_dictionary(bigram_dict, { term_index: 0,  count_index: 2, s
 symspell.lookup_compound(sentence, 1);
 ```
 
+The JavaScript methods throw on invalid settings, query distances or malformed dictionary rows. Entries loaded before an invalid row remain in the dictionary. Counts are JavaScript numbers. If a count exceeds the safe integer range, lookup throws instead of returning a rounded value.
+
 It can be compiled using `wasm-pack` (eg. `wasm-pack build --release --target nodejs`)
 
 ## Development
@@ -117,11 +123,12 @@ cargo doc --locked --all-features --no-deps
 
 The native tests use the dictionary files included in `data/`. The optional `serde` feature enables serialization of the Rust dictionary and suggestions.
 
-For WebAssembly, install `wasm-pack` and Firefox, then run:
+For WebAssembly, install `wasm-pack`, Firefox and Node.js, then run:
 
 ```sh
 cargo install wasm-pack --locked
 cargo clippy --locked --target wasm32-unknown-unknown --all-features --all-targets -- -D warnings
 wasm-pack test --firefox --headless -- --locked --all-features --lib
 wasm-pack build --release --target nodejs -- --locked
+node tests/wasm.cjs
 ```
