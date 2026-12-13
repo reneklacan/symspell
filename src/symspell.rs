@@ -455,230 +455,112 @@ impl<T: StringStrategy> SymSpell<T> {
     /// symspell.lookup_compound("whereis th elove", 2);
     /// ```
     pub fn lookup_compound(&self, input: &str, edit_distance_max: i64) -> Vec<Suggestion> {
-        //parse input string into single terms
-        let term_list1 = self.parse_words(&self.string_strategy.prepare(input));
+        self.check_distance(edit_distance_max).unwrap();
+        let prepared = self.string_strategy.prepare(input).to_lowercase();
+        let mut parts: Vec<Suggestion> = Vec::new();
+        let mut previous = None;
 
-        // let mut suggestions_previous_term: Vec<Suggestion> = Vec::new();                  //suggestions for a single term
-        let mut suggestions: Vec<Suggestion>;
-        let mut suggestion_parts: Vec<Suggestion> = Vec::new();
+        for term in prepared.split_whitespace() {
+            let single = self.lookup(term, Verbosity::Top, edit_distance_max).pop();
+            let term_len = self.string_strategy.len(term);
+            // The integer estimate 10 / 10^length is zero for all longer words.
+            let unknown_count = i64::from(term_len == 1);
 
-        //translate every term to its best suggestion, otherwise it remains unchanged
-        let mut last_combi = false;
-
-        for (i, term) in term_list1.iter().enumerate() {
-            suggestions = self.lookup(term, Verbosity::Top, edit_distance_max);
-
-            //combi check, always before split
-            if i > 0 && !last_combi {
-                let mut suggestions_combi: Vec<Suggestion> = self.lookup(
-                    &format!("{}{}", term_list1[i - 1], term_list1[i]),
-                    Verbosity::Top,
-                    edit_distance_max,
-                );
-
-                if !suggestions_combi.is_empty() {
-                    let best1 = suggestion_parts[suggestion_parts.len() - 1].clone();
-                    let best2 = if !suggestions.is_empty() {
-                        suggestions[0].clone()
-                    } else {
-                        Suggestion::new(
-                            term_list1[1].as_str(),
-                            edit_distance_max + 1,
-                            10 / (10i64).pow(self.string_strategy.len(&term_list1[i]) as u32),
-                        )
-                    };
-
-                    //if (suggestions_combi[0].distance + 1 < DamerauLevenshteinDistance(term_list1[i - 1] + " " + term_list1[i], best1.term + " " + best2.term))
-                    let distance1 = best1.distance + best2.distance;
-
-                    if (distance1 >= 0)
-                        && (suggestions_combi[0].distance + 1 < distance1
-                            || (suggestions_combi[0].distance + 1 == distance1
-                                && (suggestions_combi[0].count
-                                    > best1.count / self.corpus_word_count * best2.count)))
+            if let Some(prev) = previous.take() {
+                let joined = format!("{prev}{term}");
+                if let Some(mut combined) = self
+                    .lookup(&joined, Verbosity::Top, edit_distance_max)
+                    .pop()
+                {
+                    let last = parts.last_mut().unwrap();
+                    let (distance, count) = single
+                        .as_ref()
+                        .map_or((edit_distance_max + 1, unknown_count), |s| {
+                            (s.distance, s.count)
+                        });
+                    combined.distance += 1; // removed space
+                    let separate_distance = last.distance + distance;
+                    if combined.distance < separate_distance
+                        || (combined.distance == separate_distance
+                            && i128::from(combined.count) * i128::from(self.corpus_word_count)
+                                > i128::from(last.count) * i128::from(count))
                     {
-                        suggestions_combi[0].distance += 1;
-                        let last_i = suggestion_parts.len() - 1;
-                        suggestion_parts[last_i] = suggestions_combi[0].clone();
-                        last_combi = true;
+                        *last = combined;
                         continue;
                     }
                 }
             }
-            last_combi = false;
+            previous = Some(term);
 
-            //alway split terms without suggestion / never split terms with suggestion ed=0 / never split single char terms
-            if !suggestions.is_empty()
-                && ((suggestions[0].distance == 0)
-                    || (self.string_strategy.len(&term_list1[i]) == 1))
-            {
-                //choose best suggestion
-                suggestion_parts.push(suggestions[0].clone());
-            } else {
-                let mut suggestion_split_best = if !suggestions.is_empty() {
-                    //add original term
-                    suggestions[0].clone()
-                } else {
-                    //if no perfect suggestion, split word into pairs
-                    Suggestion::empty()
+            if let Some(exact @ Suggestion { distance: 0, .. }) = single {
+                parts.push(exact);
+                continue;
+            }
+
+            // Both halves must be within reach of a dictionary word.
+            let limit = (self.max_length + edit_distance_max) as usize;
+            let mut best = single.clone();
+            for j in term_len.saturating_sub(limit).max(1)..term_len.min(limit + 1) {
+                let first = self.string_strategy.slice(term, 0, j);
+                let Some(left) = self.lookup(&first, Verbosity::Top, edit_distance_max).pop()
+                else {
+                    continue;
                 };
-
-                let term_length = self.string_strategy.len(&term_list1[i]);
-
-                if term_length > 1 {
-                    for j in 1..term_length {
-                        let part1 = self.string_strategy.slice(&term_list1[i], 0, j);
-                        let part2 = self.string_strategy.slice(&term_list1[i], j, term_length);
-
-                        let mut suggestion_split = Suggestion::empty();
-
-                        let suggestions1 = self.lookup(&part1, Verbosity::Top, edit_distance_max);
-
-                        if !suggestions1.is_empty() {
-                            let suggestions2 =
-                                self.lookup(&part2, Verbosity::Top, edit_distance_max);
-
-                            if !suggestions2.is_empty() {
-                                //select best suggestion for split pair
-                                suggestion_split.term =
-                                    format!("{} {}", suggestions1[0].term, suggestions2[0].term);
-
-                                let mut distance2 = edit_distance::distance(
-                                    &term_list1[i],
-                                    &format!("{} {}", suggestions1[0].term, suggestions2[0].term),
-                                    edit_distance_max,
-                                );
-
-                                if distance2 < 0 {
-                                    distance2 = edit_distance_max + 1;
-                                }
-
-                                if !suggestion_split_best.term.is_empty() {
-                                    if distance2 > suggestion_split_best.distance {
-                                        continue;
-                                    }
-                                    if distance2 < suggestion_split_best.distance {
-                                        suggestion_split_best = Suggestion::empty();
-                                    }
-                                }
-                                let count2: i64 = match self.bigrams.get(&*suggestion_split.term) {
-                                    Some(&bigram_frequency) => {
-                                        // increase count, if split
-                                        // corrections are part of or
-                                        // identical to input single term
-                                        // correction exists
-                                        if !suggestions.is_empty() {
-                                            let best_si = &suggestions[0];
-                                            // # alternatively remove the
-                                            // # single term from
-                                            // # suggestion_split, but then
-                                            // # other splittings could win
-                                            if suggestion_split.term == term_list1[i] {
-                                                // # make count bigger than
-                                                // # count of single term
-                                                // # correction
-                                                cmp::max(bigram_frequency, best_si.count + 2)
-                                            } else if suggestions1[0].term == best_si.term
-                                                || suggestions2[0].term == best_si.term
-                                            {
-                                                // # make count bigger than
-                                                // # count of single term
-                                                // # correction
-                                                cmp::max(bigram_frequency, best_si.count + 1)
-                                            } else {
-                                                bigram_frequency
-                                            }
-                                        // no single term correction exists
-                                        } else if suggestion_split.term == term_list1[i] {
-                                            cmp::max(
-                                                bigram_frequency,
-                                                cmp::max(
-                                                    suggestions1[0].count,
-                                                    suggestions2[0].count,
-                                                ) + 2,
-                                            )
-                                        } else {
-                                            bigram_frequency
-                                        }
-                                    }
-                                    None => {
-                                        // The Naive Bayes probability of
-                                        // the word combination is the
-                                        // product of the two word
-                                        // probabilities: P(AB)=P(A)*P(B)
-                                        // use it to estimate the frequency
-                                        // count of the combination, which
-                                        // then is used to rank/select the
-                                        // best splitting variant
-                                        cmp::min(
-                                            self.bigram_min_count,
-                                            ((suggestions1[0].count as f64)
-                                                / (self.corpus_word_count as f64)
-                                                * (suggestions2[0].count as f64))
-                                                as i64,
-                                        )
-                                    }
-                                };
-                                suggestion_split.distance = distance2;
-                                suggestion_split.count = count2;
-
-                                //early termination of split
-                                if suggestion_split_best.term.is_empty()
-                                    || suggestion_split.count > suggestion_split_best.count
-                                {
-                                    suggestion_split_best = suggestion_split.clone();
-                                }
-                            }
+                let second = self.string_strategy.suffix(term, j);
+                let Some(right) = self
+                    .lookup(&second, Verbosity::Top, edit_distance_max)
+                    .pop()
+                else {
+                    continue;
+                };
+                let split = format!("{} {}", left.term, right.term);
+                let mut distance = edit_distance::distance(term, &split, edit_distance_max);
+                if distance < 0 {
+                    distance = edit_distance_max + 1;
+                }
+                if best.as_ref().is_some_and(|s| distance > s.distance) {
+                    continue;
+                }
+                let count = match self.bigrams.get(split.as_str()) {
+                    Some(&frequency) => match &single {
+                        // Favor a known bigram that retains the single-word correction.
+                        Some(s) if left.term == s.term || right.term == s.term => {
+                            frequency.max(s.count.saturating_add(1))
                         }
+                        _ => frequency,
+                    },
+                    None => {
+                        // Estimate the joint frequency assuming independent words.
+                        let estimate =
+                            left.count as f64 / self.corpus_word_count as f64 * right.count as f64;
+                        self.bigram_min_count.min(estimate as i64)
                     }
-
-                    if !suggestion_split_best.term.is_empty() {
-                        //select best suggestion for split pair
-                        suggestion_parts.push(suggestion_split_best.clone());
-                    } else {
-                        let mut si = Suggestion::empty();
-                        // NOTE: this effectively clamps si_count to a certain minimum value, which it can't go below
-                        let si_count: f64 = 10f64
-                            / ((10i64)
-                                .saturating_pow(self.string_strategy.len(&term_list1[i]) as u32))
-                                as f64;
-
-                        si.term = term_list1[i].clone();
-                        si.count = si_count as i64;
-                        si.distance = edit_distance_max + 1;
-                        suggestion_parts.push(si);
-                    }
-                } else {
-                    let mut si = Suggestion::empty();
-                    // NOTE: this effectively clamps si_count to a certain minimum value, which it can't go below
-                    let si_count: f64 = 10f64
-                        / ((10i64).saturating_pow(self.string_strategy.len(&term_list1[i]) as u32))
-                            as f64;
-
-                    si.term = term_list1[i].clone();
-                    si.count = si_count as i64;
-                    si.distance = edit_distance_max + 1;
-                    suggestion_parts.push(si);
+                };
+                if best
+                    .as_ref()
+                    .is_none_or(|s| distance < s.distance || count > s.count)
+                {
+                    best = Some(Suggestion::new(split, distance, count));
                 }
             }
+            parts.push(
+                best.unwrap_or_else(|| Suggestion::new(term, edit_distance_max + 1, unknown_count)),
+            );
         }
 
-        let mut suggestion = Suggestion::empty();
-
-        let mut tmp_count: f64 = self.corpus_word_count as f64;
-
-        let mut s = "".to_string();
-        for si in suggestion_parts {
-            s.push_str(&si.term);
-            s.push(' ');
-            tmp_count *= si.count as f64 / self.corpus_word_count as f64;
+        let mut parts = parts.into_iter();
+        let mut result = parts.next().unwrap_or_else(Suggestion::empty);
+        if parts.len() > 0 {
+            let mut count = result.count as f64;
+            for part in parts {
+                result.term.push(' ');
+                result.term.push_str(&part.term);
+                count *= part.count as f64 / self.corpus_word_count as f64;
+            }
+            result.count = count as i64;
         }
-
-        suggestion.term = s.trim().to_string();
-        suggestion.count = tmp_count as i64;
-        suggestion.distance = edit_distance::distance(input, &suggestion.term, 2i64.pow(31) - 1);
-
-        vec![suggestion]
+        result.distance = edit_distance::distance(input, &result.term, i64::MAX);
+        vec![result]
     }
 
     /// Divides a string into words by inserting missing spaces at the appropriate positions
@@ -934,13 +816,6 @@ impl<T: StringStrategy> SymSpell<T> {
         s.hash(&mut hasher);
         hasher.finish()
     }
-
-    fn parse_words(&self, text: &str) -> Vec<String> {
-        text.to_lowercase()
-            .split_whitespace()
-            .map(|s| s.to_string())
-            .collect()
-    }
 }
 
 #[cfg(test)]
@@ -968,6 +843,47 @@ mod tests {
                 .build()
                 .is_err()
         );
+    }
+
+    fn dictionary(lines: &[&str]) -> SymSpell<UnicodeStringStrategy> {
+        let mut speller = SymSpell::default();
+        for line in lines {
+            assert!(speller.load_dictionary_line(line, 0, 1, " "));
+        }
+        speller
+    }
+
+    #[test]
+    fn joins_long_unknown_tokens_without_overflow() {
+        let tail = "b".repeat(64);
+        let speller = dictionary(&[&format!("abc{tail} 5")]);
+        let result = speller.lookup_compound(&format!("abc {tail}"), 2);
+        assert_eq!(result[0].term, format!("abc{tail}"));
+        assert_eq!(result[0].distance, 1);
+    }
+
+    #[test]
+    fn breaks_join_ties_by_estimated_frequency() {
+        let speller = dictionary(&["in 8469404971", "to 12136980858", "int 54000221"]);
+        assert_eq!(speller.lookup_compound("in t", 2)[0].term, "in to");
+        let speller = dictionary(&["in 10", "to 20", "int 5"]);
+        assert_eq!(speller.lookup_compound("in t", 2)[0].term, "int");
+    }
+
+    #[test]
+    fn single_compound_term_preserves_count() {
+        let speller = dictionary(&["word 63"]);
+        assert_eq!(speller.lookup_compound("word", 2)[0].count, 63);
+    }
+
+    #[test]
+    fn compound_handles_empty_input_and_saturated_bigram_boosts() {
+        let mut speller = dictionary(&["a 9223372036854775807", "b 1"]);
+        speller.load_bigram_dictionary_line("a b 10", 0, 2, " ");
+        assert_eq!(speller.lookup_compound("ab", 1)[0].count, i64::MAX);
+        let empty = speller.lookup_compound("", 1);
+        assert_eq!(empty[0].term, "");
+        assert_eq!(empty[0].count, 0);
     }
 
     #[test]
