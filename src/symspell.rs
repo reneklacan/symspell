@@ -5,7 +5,6 @@ use std::collections::hash_map::DefaultHasher;
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader};
-use std::path::Path;
 
 use crate::composition::Composition;
 use crate::edit_distance;
@@ -61,8 +60,22 @@ impl<T: StringStrategy> Default for SymSpell<T> {
     }
 }
 
+fn read_dictionary(corpus: &str, mut load_line: impl FnMut(&str)) -> bool {
+    let Ok(file) = File::open(corpus) else {
+        return false;
+    };
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else {
+            return false;
+        };
+        load_line(&line);
+    }
+    true
+}
+
 impl<T: StringStrategy> SymSpell<T> {
     /// Load multiple dictionary entries from a file of word/frequency count pairs.
+    /// Returns false on I/O errors. Malformed lines are skipped.
     ///
     /// # Arguments
     ///
@@ -77,21 +90,13 @@ impl<T: StringStrategy> SymSpell<T> {
         count_index: i64,
         separator: &str,
     ) -> bool {
-        if !Path::new(corpus).exists() {
-            return false;
-        }
-
-        let file = File::open(corpus).expect("file not found");
-        let sr = BufReader::new(file);
-
-        for line in sr.lines() {
-            let line_str = line.unwrap();
-            self.load_dictionary_line(&line_str, term_index, count_index, separator);
-        }
-        true
+        read_dictionary(corpus, |line| {
+            self.load_dictionary_line(line, term_index, count_index, separator);
+        })
     }
 
     /// Load single dictionary entry from word/frequency count pair.
+    /// Returns false for missing fields or invalid counts.
     ///
     /// # Arguments
     ///
@@ -106,22 +111,16 @@ impl<T: StringStrategy> SymSpell<T> {
         count_index: i64,
         separator: &str,
     ) -> bool {
-        let line_parts: Vec<&str> = line.split(separator).collect();
-        if line_parts.len() >= 2 {
-            let key = self
-                .string_strategy
-                .prepare(line_parts[term_index as usize]);
-            let count = match line_parts[count_index as usize].parse::<i64>() {
-                Ok(c) => c,
-                Err(_) => return false,
-            };
-
-            self.create_dictionary_entry(key, count);
-        }
+        let Some((key, count)) = self.parse_entry(line, term_index, count_index, separator, false)
+        else {
+            return false;
+        };
+        self.create_dictionary_entry(key, count);
         true
     }
 
     /// Load multiple bigram entries from a file of bigram/frequency count pairs.
+    /// Returns false on I/O errors. Malformed lines are skipped.
     ///
     /// # Arguments
     ///
@@ -136,19 +135,13 @@ impl<T: StringStrategy> SymSpell<T> {
         count_index: i64,
         separator: &str,
     ) -> bool {
-        if !Path::new(corpus).exists() {
-            return false;
-        }
-        let file = File::open(corpus).expect("file not found");
-        let sr = BufReader::new(file);
-        for line in sr.lines() {
-            let line_str = line.unwrap();
-            self.load_bigram_dictionary_line(&line_str, term_index, count_index, separator);
-        }
-        true
+        read_dictionary(corpus, |line| {
+            self.load_bigram_dictionary_line(line, term_index, count_index, separator);
+        })
     }
 
     /// Load single dictionary entry from bigram/frequency count pair.
+    /// Returns false for missing fields or invalid counts.
     ///
     /// # Arguments
     ///
@@ -163,29 +156,45 @@ impl<T: StringStrategy> SymSpell<T> {
         count_index: i64,
         separator: &str,
     ) -> bool {
-        let line_parts: Vec<&str> = line.split(separator).collect();
-        let line_parts_len = if separator == " " { 3 } else { 2 };
-        if line_parts.len() >= line_parts_len {
-            let key = if separator == " " {
-                self.string_strategy.prepare(&format!(
-                    "{} {}",
-                    line_parts[term_index as usize],
-                    line_parts[(term_index + 1) as usize]
-                ))
-            } else {
-                self.string_strategy
-                    .prepare(line_parts[term_index as usize])
-            };
-            let count = match line_parts[count_index as usize].parse::<i64>() {
-                Ok(c) => c,
-                Err(_) => return false,
-            };
-            self.bigrams.insert(key.into_boxed_str(), count);
-            if count < self.bigram_min_count {
-                self.bigram_min_count = count;
-            }
-        }
+        let Some((key, count)) =
+            self.parse_entry(line, term_index, count_index, separator, separator == " ")
+        else {
+            return false;
+        };
+        self.bigrams.insert(key.into_boxed_str(), count);
+        self.bigram_min_count = self.bigram_min_count.min(count);
         true
+    }
+
+    fn parse_entry(
+        &self,
+        line: &str,
+        term_index: i64,
+        count_index: i64,
+        separator: &str,
+        two_words: bool,
+    ) -> Option<(String, i64)> {
+        if term_index == count_index
+            || (two_words && term_index.checked_add(1) == Some(count_index))
+        {
+            return None;
+        }
+        let mut fields = line.split(separator);
+        let count = fields
+            .clone()
+            .nth(usize::try_from(count_index).ok()?)?
+            .parse()
+            .ok()?;
+        let first = fields
+            .nth(usize::try_from(term_index).ok()?)
+            .filter(|s| !s.is_empty())?;
+        let key = if two_words {
+            let second = fields.next().filter(|s| !s.is_empty())?;
+            self.string_strategy.prepare(&format!("{first} {second}"))
+        } else {
+            self.string_strategy.prepare(first)
+        };
+        Some((key, count))
     }
 
     /// Find suggested spellings for a given input word, using the maximum
@@ -1071,6 +1080,50 @@ mod tests {
         // empty input with edit distance 0 matches nothing
         let results = sym_spell.lookup("", Verbosity::Top, 0);
         assert!(results.is_empty());
+    }
+
+    #[test]
+    fn rejects_missing_or_invalid_dictionary_columns() {
+        let mut speller = SymSpell::<UnicodeStringStrategy>::default();
+        for (line, term, count) in [
+            ("word", 0, 1),
+            ("word 1", -1, 1),
+            ("word 1", 0, 2),
+            ("word 1", 2, 1),
+            (" 1", 0, 1),
+        ] {
+            assert!(!speller.load_dictionary_line(line, term, count, " "));
+        }
+        for (line, term, count) in [
+            ("a b", 0, 2),
+            ("a 1", 0, 1),
+            ("a b 1", 2, 2),
+            ("a b 1", 0, -1),
+            ("a b 1", i64::MAX, 2),
+            ("a  1", 0, 2),
+        ] {
+            assert!(!speller.load_bigram_dictionary_line(line, term, count, " "));
+        }
+        assert!(speller.words.is_empty());
+        assert!(speller.bigrams.is_empty());
+    }
+
+    #[test]
+    fn loads_custom_columns_and_separators() {
+        let mut speller = SymSpell::<UnicodeStringStrategy>::default();
+        assert!(speller.load_dictionary_line("5|café", 1, 0, "|"));
+        assert!(speller.load_bigram_dictionary_line("7 café noir", 1, 0, " "));
+        assert!(speller.load_bigram_dictionary_line("café crème\t9", 0, 1, "\t"));
+        assert_eq!(speller.words["café"], 5);
+        assert_eq!(speller.bigrams["café noir"], 7);
+        assert_eq!(speller.bigrams["café crème"], 9);
+    }
+
+    #[test]
+    fn dictionary_read_errors_return_false() {
+        let mut speller = SymSpell::<UnicodeStringStrategy>::default();
+        assert!(!speller.load_dictionary("data", 0, 1, " "));
+        assert!(!speller.load_bigram_dictionary("data", 0, 2, " "));
     }
 
     #[test]
